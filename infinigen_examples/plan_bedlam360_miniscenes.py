@@ -9,7 +9,8 @@ from itertools import combinations, permutations
 from pathlib import Path
 from statistics import median
 
-from shapely.geometry import Point
+import numpy as np
+from shapely.geometry import Point, Polygon
 
 from infinigen_examples.validate_scene_collision_metadata import (
     CAPSULE_HEIGHT_M,
@@ -19,6 +20,7 @@ from infinigen_examples.validate_scene_collision_metadata import (
     ROOT_EXPORT_SCHEMA_VERSION,
     _collect_motion_root_paths,
     _evaluate_motion_root_pair,
+    _extract_trans_ground_components,
     _find_room,
     _find_room_obstacles,
     _load_metadata,
@@ -27,6 +29,7 @@ from infinigen_examples.validate_scene_collision_metadata import (
     _obstacle_polygon,
     _room_polygon,
     _transform_motion_root_to_spawn,
+    _yaw_from_axis_angle,
     _write_json,
     export_motion_root_from_npz,
 )
@@ -37,12 +40,54 @@ STARTERPACK_WHITELIST_PATH = Path(
 )
 MIN_HUMAN_WALL_CLEARANCE_M = 0.8
 MIN_HUMAN_OBSTACLE_CLEARANCE_M = 0.25
+HUMAN_BOUNDS_XY_HALF_EXTENT_M = 0.45
+HUMAN_BOUNDS_Z_MIN_M = -0.05
+HUMAN_BOUNDS_Z_MAX_M = 1.95
 
 PATH_LENGTH_BINS_M = (0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, float("inf"))
 DEFAULT_CAMERA_DISTANCE_BINS_M = (0.0, 1.5, 3.0, 999.0)
 DEFAULT_AZIMUTH_BIN_COUNT = 8
 DEFAULT_AZIMUTH_BIN_COUNT_FINE = 12
 DEFAULT_SCALE_BIN_THRESHOLDS_M = (0.75, 1.5, 3.0, 5.0)
+DEFAULT_SMPLX_MODEL_DIR = Path("/media/mathis/PANO/BEDLAM2/models")
+SMPLX_COLLISION_JOINTS = {
+    "pelvis": 0,
+    "left_hip": 1,
+    "right_hip": 2,
+    "spine1": 3,
+    "left_knee": 4,
+    "right_knee": 5,
+    "spine2": 6,
+    "left_ankle": 7,
+    "right_ankle": 8,
+    "spine3": 9,
+    "left_foot": 10,
+    "right_foot": 11,
+    "neck": 12,
+    "left_collar": 13,
+    "right_collar": 14,
+    "head": 15,
+    "left_shoulder": 16,
+    "right_shoulder": 17,
+    "left_elbow": 18,
+    "right_elbow": 19,
+    "left_wrist": 20,
+    "right_wrist": 21,
+}
+SMPLX_COLLISION_SEGMENTS = (
+    ("torso_pelvis_spine", "pelvis", "spine3", 0.18),
+    ("torso_spine_head", "spine3", "head", 0.16),
+    ("left_upper_arm", "left_shoulder", "left_elbow", 0.08),
+    ("left_lower_arm", "left_elbow", "left_wrist", 0.07),
+    ("right_upper_arm", "right_shoulder", "right_elbow", 0.08),
+    ("right_lower_arm", "right_elbow", "right_wrist", 0.07),
+    ("left_thigh", "left_hip", "left_knee", 0.12),
+    ("left_shin", "left_knee", "left_ankle", 0.10),
+    ("left_foot", "left_ankle", "left_foot", 0.08),
+    ("right_thigh", "right_hip", "right_knee", 0.12),
+    ("right_shin", "right_knee", "right_ankle", 0.10),
+    ("right_foot", "right_ankle", "right_foot", 0.08),
+)
 
 
 def _expected_vertical_axis_for_ground_axes(npz_trans_ground_axes):
@@ -161,6 +206,7 @@ def _spawn_pose_summary(spawn_index, spawn_pose):
         "activity_hint": spawn_pose.get("activity_hint"),
         "pose_type": spawn_pose.get("pose_type"),
         "source": spawn_pose.get("source"),
+        "support_surface": spawn_pose.get("support_surface"),
     }
 
 
@@ -173,6 +219,222 @@ def _motion_summary(motion_root_path, payload):
         "frame_count": payload.get("frame_count"),
         "mocap_frame_rate": payload.get("mocap_frame_rate"),
     }
+
+
+def _npz_scalar_to_string(value, fallback="neutral"):
+    try:
+        if hasattr(value, "item"):
+            value = value.item()
+    except ValueError:
+        pass
+    text = str(value or fallback).strip().lower()
+    if text in {"male", "female", "neutral"}:
+        return text
+    return fallback
+
+
+def _smplx_collision_skeleton_cache_path(cache_dir, motion_id, npz_trans_ground_axes):
+    safe_motion_id = _normalize_motion_id(motion_id).replace("/", "_")
+    return Path(cache_dir) / f"{safe_motion_id}_smplx_collision_skeleton_{npz_trans_ground_axes}.json"
+
+
+def _export_smplx_collision_skeleton_from_npz(
+    motion_id,
+    output_path,
+    npz_root=DEFAULT_BEDLAM_NPZ_ROOT,
+    smplx_model_dir=DEFAULT_SMPLX_MODEL_DIR,
+    npz_trans_ground_axes=DEFAULT_NPZ_TRANS_GROUND_AXES,
+    batch_size=256,
+):
+    try:
+        import torch
+        import smplx
+    except ImportError as exc:
+        raise RuntimeError(
+            "SMPL-X skeleton collision mode requires optional packages. "
+            "Run with: uv run --with shapely --with numpy --with torch --with smplx ..."
+        ) from exc
+
+    npz_path = Path(npz_root) / f"{_normalize_motion_id(motion_id)}.npz"
+    if not npz_path.is_file():
+        raise FileNotFoundError(f"BEDLAM motion NPZ not found for skeleton export: {npz_path}")
+    smplx_model_dir = Path(smplx_model_dir)
+    if not smplx_model_dir.is_dir():
+        raise FileNotFoundError(f"SMPL-X model dir not found: {smplx_model_dir}")
+
+    payload = np.load(npz_path, allow_pickle=True)
+    trans = np.asarray(payload["trans"], dtype=np.float32)
+    poses = np.asarray(payload["poses"], dtype=np.float32)
+    betas = np.asarray(payload.get("betas", np.zeros(16, dtype=np.float32)), dtype=np.float32)
+    gender = _npz_scalar_to_string(payload.get("gender", "neutral"))
+    mocap_frame_rate = float(payload.get("mocap_frame_rate", 30.0))
+    if trans.ndim != 2 or trans.shape[1] < 3:
+        raise RuntimeError(f"Unexpected trans shape in {npz_path}: {trans.shape}")
+    if poses.ndim != 2 or poses.shape[1] < 66:
+        raise RuntimeError(f"Unexpected poses shape in {npz_path}: {poses.shape}")
+
+    model_batch_size = min(int(batch_size), int(poses.shape[0]))
+    model = smplx.create(
+        str(smplx_model_dir),
+        model_type="smplx",
+        gender=gender,
+        num_betas=int(betas.shape[0]),
+        use_pca=False,
+        flat_hand_mean=True,
+        batch_size=model_batch_size,
+    )
+    model.eval()
+
+    global_orient = poses[:, :3]
+    initial_yaw = float(_yaw_from_axis_angle(global_orient[0])) if len(global_orient) else 0.0
+    c = math.cos(-initial_yaw)
+    s = math.sin(-initial_yaw)
+
+    frames = []
+    joint_names = list(SMPLX_COLLISION_JOINTS.keys())
+    joint_indices = [SMPLX_COLLISION_JOINTS[name] for name in joint_names]
+    with torch.no_grad():
+        for start in range(0, poses.shape[0], model_batch_size):
+            end = min(start + model_batch_size, poses.shape[0])
+            chunk = poses[start:end]
+            count = int(end - start)
+            trans_chunk = trans[start:end, :3]
+            if count < model_batch_size:
+                pad_count = model_batch_size - count
+                chunk = np.concatenate(
+                    [chunk, np.repeat(chunk[-1:], pad_count, axis=0)],
+                    axis=0,
+                )
+                trans_chunk = np.concatenate(
+                    [trans_chunk, np.repeat(trans_chunk[-1:], pad_count, axis=0)],
+                    axis=0,
+                )
+            kwargs = {
+                "global_orient": torch.as_tensor(chunk[:, :3], dtype=torch.float32),
+                "body_pose": torch.as_tensor(chunk[:, 3:66], dtype=torch.float32),
+                "betas": torch.as_tensor(np.repeat(betas[None, :], model_batch_size, axis=0), dtype=torch.float32),
+                "expression": torch.zeros((model_batch_size, 10), dtype=torch.float32),
+                "transl": torch.as_tensor(trans_chunk, dtype=torch.float32),
+                "return_verts": False,
+            }
+            if poses.shape[1] >= 75:
+                kwargs["jaw_pose"] = torch.as_tensor(chunk[:, 66:69], dtype=torch.float32)
+                kwargs["leye_pose"] = torch.as_tensor(chunk[:, 69:72], dtype=torch.float32)
+                kwargs["reye_pose"] = torch.as_tensor(chunk[:, 72:75], dtype=torch.float32)
+            if poses.shape[1] >= 165:
+                kwargs["left_hand_pose"] = torch.as_tensor(chunk[:, 75:120], dtype=torch.float32)
+                kwargs["right_hand_pose"] = torch.as_tensor(chunk[:, 120:165], dtype=torch.float32)
+            output = model(**kwargs)
+            joints = output.joints[:, joint_indices, :].detach().cpu().numpy()
+            for local_index in range(count):
+                frame_idx = start + local_index
+                ground_x, ground_y, vertical, _vertical_axis = _extract_trans_ground_components(
+                    joints[local_index],
+                    npz_trans_ground_axes,
+                )
+                ground_x = np.asarray(ground_x, dtype=float) - float(trans[0, 0])
+                if str(npz_trans_ground_axes) == "xz":
+                    ground_y = np.asarray(ground_y, dtype=float) - float(trans[0, 2])
+                    vertical = np.asarray(vertical, dtype=float) - float(trans[0, 1])
+                else:
+                    ground_y = np.asarray(ground_y, dtype=float) - float(trans[0, 1])
+                    vertical = np.asarray(vertical, dtype=float) - float(trans[0, 2])
+                rotated_x = c * ground_x - s * ground_y
+                rotated_y = s * ground_x + c * ground_y
+                frames.append(
+                    {
+                        "frame_index": int(frame_idx),
+                        "time_sec": float(frame_idx / mocap_frame_rate),
+                        "joints_m": {
+                            joint_name: [
+                                float(rotated_x[joint_offset]),
+                                float(rotated_y[joint_offset]),
+                                float(vertical[joint_offset]),
+                            ]
+                            for joint_offset, joint_name in enumerate(joint_names)
+                        },
+                    }
+                )
+
+    exported = {
+        "source": {
+            "type": "BEDLAM/SMPL-X collision skeleton",
+            "asset_id": _normalize_motion_id(motion_id),
+            "npz_path": str(npz_path),
+            "smplx_model_dir": str(smplx_model_dir),
+        },
+        "schema_version": 1,
+        "trans_ground_axes": str(npz_trans_ground_axes),
+        "normalization": {
+            "first_frame_translation_subtracted": True,
+            "first_frame_yaw_neutralized": True,
+            "initial_root_yaw_rad": initial_yaw,
+        },
+        "joint_names": joint_names,
+        "segments": [
+            {"name": name, "joint_a": joint_a, "joint_b": joint_b, "radius_m": radius_m}
+            for name, joint_a, joint_b, radius_m in SMPLX_COLLISION_SEGMENTS
+        ],
+        "frame_count": int(len(frames)),
+        "mocap_frame_rate": mocap_frame_rate,
+        "frames": frames,
+    }
+    _write_json(output_path, exported)
+    return exported
+
+
+def _load_or_export_smplx_collision_skeleton(
+    motion_id,
+    cache_dir,
+    npz_root=DEFAULT_BEDLAM_NPZ_ROOT,
+    smplx_model_dir=DEFAULT_SMPLX_MODEL_DIR,
+    npz_trans_ground_axes=DEFAULT_NPZ_TRANS_GROUND_AXES,
+    batch_size=256,
+):
+    if cache_dir is None:
+        raise RuntimeError("smplx_skeleton mode requires a skeleton cache directory")
+    cache_path = _smplx_collision_skeleton_cache_path(cache_dir, motion_id, npz_trans_ground_axes)
+    if cache_path.is_file():
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        if int(payload.get("schema_version", 0)) >= 1:
+            return payload
+    return _export_smplx_collision_skeleton_from_npz(
+        motion_id,
+        cache_path,
+        npz_root=npz_root,
+        smplx_model_dir=smplx_model_dir,
+        npz_trans_ground_axes=npz_trans_ground_axes,
+        batch_size=batch_size,
+    )
+
+
+def _transform_skeleton_frames_to_spawn(skeleton_frames, spawn_pose):
+    spawn_xyz = spawn_pose.get("position_xyz") or [0.0, 0.0, 0.0]
+    spawn_xy = (float(spawn_xyz[0]), float(spawn_xyz[1]))
+    base_z = float(spawn_xyz[2]) if len(spawn_xyz) >= 3 else 0.0
+    spawn_yaw = float(spawn_pose.get("yaw") or 0.0)
+    c = math.cos(spawn_yaw)
+    s = math.sin(spawn_yaw)
+    transformed = []
+    for frame in skeleton_frames or []:
+        joints = {}
+        for joint_name, xyz in (frame.get("joints_m") or {}).items():
+            x = float(xyz[0])
+            y = float(xyz[1])
+            z = float(xyz[2]) if len(xyz) >= 3 else 0.0
+            joints[joint_name] = [
+                float(spawn_xy[0] + c * x - s * y),
+                float(spawn_xy[1] + s * x + c * y),
+                float(base_z + z),
+            ]
+        transformed.append(
+            {
+                "frame_index": int(frame.get("frame_index", len(transformed))),
+                "time_sec": float(frame.get("time_sec", 0.0)),
+                "joints_m": joints,
+            }
+        )
+    return transformed
 
 
 def _load_allowed_motion_ids(motion_set_mode, starterpack_whitelist_path):
@@ -483,28 +745,452 @@ def _parse_spawn_yaw_sweep_deg(value):
     return unique
 
 
+def _xy_polygon_points(record, key):
+    polygon = (record or {}).get(key, []) or []
+    if isinstance(polygon, dict):
+        polygon = polygon.get("exterior") or polygon.get("coordinates") or []
+        if (
+            isinstance(polygon, list)
+            and len(polygon) == 1
+            and isinstance(polygon[0], list)
+            and polygon[0]
+            and isinstance(polygon[0][0], (list, tuple))
+        ):
+            polygon = polygon[0]
+    points = []
+    for item in polygon:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        try:
+            x = float(item[0])
+            y = float(item[1])
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(x) and math.isfinite(y):
+            points.append((x, y))
+    return points
+
+
+def _point_segment_distance_xy(point_xy, a_xy, b_xy):
+    px, py = float(point_xy[0]), float(point_xy[1])
+    ax, ay = float(a_xy[0]), float(a_xy[1])
+    bx, by = float(b_xy[0]), float(b_xy[1])
+    abx = bx - ax
+    aby = by - ay
+    denom = abx * abx + aby * aby
+    if denom <= 1e-12:
+        return float(math.hypot(px - ax, py - ay))
+    t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / denom))
+    cx = ax + t * abx
+    cy = ay + t * aby
+    return float(math.hypot(px - cx, py - cy))
+
+
+def _point_on_segment_xy(point_xy, a_xy, b_xy, eps=1e-9):
+    return _point_segment_distance_xy(point_xy, a_xy, b_xy) <= float(eps)
+
+
+def _point_in_polygon_xy(point_xy, polygon_points):
+    points = list(polygon_points or [])
+    if len(points) < 3:
+        return False
+    px, py = float(point_xy[0]), float(point_xy[1])
+    inside = False
+    for index, a_xy in enumerate(points):
+        b_xy = points[(index + 1) % len(points)]
+        if _point_on_segment_xy((px, py), a_xy, b_xy):
+            return True
+        ax, ay = a_xy
+        bx, by = b_xy
+        crosses = (ay > py) != (by > py)
+        if crosses:
+            x_at_y = (bx - ax) * (py - ay) / (by - ay) + ax
+            if px < x_at_y:
+                inside = not inside
+    return bool(inside)
+
+
+def _point_polygon_boundary_distance_xy(point_xy, polygon_points):
+    points = list(polygon_points or [])
+    if len(points) < 2:
+        return None
+    return min(
+        _point_segment_distance_xy(point_xy, points[index], points[(index + 1) % len(points)])
+        for index in range(len(points))
+    )
+
+
+def _point_polygon_clearance_xy(point_xy, polygon_points, radius_m=0.0):
+    boundary_distance = _point_polygon_boundary_distance_xy(point_xy, polygon_points)
+    if boundary_distance is None:
+        return None
+    if _point_in_polygon_xy(point_xy, polygon_points):
+        return float(boundary_distance) - float(radius_m)
+    return -float(boundary_distance) - float(radius_m)
+
+
 def _point_clearance_to_obstacles_m(room_obstacles, point_xy):
-    point = Point(point_xy)
     best = None
     for obstacle in room_obstacles:
-        poly = _obstacle_polygon(obstacle)
-        if poly is None or poly.is_empty:
+        if _is_rug_obstacle(obstacle):
             continue
-        distance = float(poly.distance(point))
+        polygon_points = _xy_polygon_points(obstacle, "footprint_world_xy")
+        if len(polygon_points) < 3:
+            continue
+        boundary_distance = _point_polygon_boundary_distance_xy(point_xy, polygon_points)
+        if boundary_distance is None:
+            continue
+        distance = 0.0 if _point_in_polygon_xy(point_xy, polygon_points) else float(boundary_distance)
         best = distance if best is None else min(best, distance)
     return best
 
 
-def _point_clearance_to_room_boundary_m(room_poly, point_xy):
-    point = Point(point_xy)
-    if room_poly is None or room_poly.is_empty or (not room_poly.covers(point)):
+def _polygon_from_xy_points(points):
+    try:
+        polygon = Polygon([(float(x), float(y)) for x, y in points or []])
+        if polygon.is_empty or not polygon.is_valid:
+            return None
+        return polygon
+    except Exception:
         return None
-    return float(room_poly.boundary.distance(point))
+
+
+def _bounds_square_points_xy(point_xy, half_extent_m):
+    x, y = float(point_xy[0]), float(point_xy[1])
+    h = max(0.0, float(half_extent_m))
+    return [
+        (x - h, y - h),
+        (x - h, y + h),
+        (x + h, y + h),
+        (x + h, y - h),
+    ]
+
+
+def _bounds_square_clearance_to_room_m(room_boundary, point_xy, half_extent_m):
+    if isinstance(room_boundary, (list, tuple)):
+        polygon_points = list(room_boundary)
+    elif room_boundary is not None:
+        try:
+            polygon_points = list(room_boundary.exterior.coords)
+        except Exception:
+            polygon_points = []
+    else:
+        polygon_points = []
+    if len(polygon_points) < 3:
+        return None, [], []
+    corners = _bounds_square_points_xy(point_xy, half_extent_m)
+    corner_clearances = []
+    outside_corners = []
+    for corner in corners:
+        clearance = _point_polygon_clearance_xy(corner, polygon_points, radius_m=0.0)
+        corner_clearances.append(clearance)
+        if clearance is None or clearance < 0.0:
+            outside_corners.append([float(corner[0]), float(corner[1])])
+    valid_clearances = [value for value in corner_clearances if value is not None]
+    min_clearance = min(valid_clearances) if valid_clearances else None
+    return min_clearance, outside_corners, corners
+
+
+def _bounds_square_clearance_to_obstacles_m(
+    room_obstacles,
+    point_xy,
+    half_extent_m,
+    z_min_m,
+    z_max_m,
+    support_surface_name=None,
+):
+    center_xy = (float(point_xy[0]), float(point_xy[1]))
+    half_extent_m = max(0.0, float(half_extent_m))
+    square_points = _bounds_square_points_xy(center_xy, half_extent_m)
+    if half_extent_m <= 0.0:
+        return None, [], []
+
+    def _point_square_distance_m(query_xy):
+        dx = abs(float(query_xy[0]) - center_xy[0]) - half_extent_m
+        dy = abs(float(query_xy[1]) - center_xy[1]) - half_extent_m
+        outside_dx = max(float(dx), 0.0)
+        outside_dy = max(float(dy), 0.0)
+        if dx <= 0.0 and dy <= 0.0:
+            return 0.0
+        return float(math.hypot(outside_dx, outside_dy))
+
+    min_clearance = None
+    collision_labels = []
+    collision_types = []
+    for obstacle in room_obstacles:
+        if support_surface_name and obstacle.get("object_name") == support_surface_name:
+            continue
+        if _is_rug_obstacle(obstacle):
+            continue
+        polygon_points = _xy_polygon_points(obstacle, "footprint_world_xy")
+        if len(polygon_points) < 3:
+            continue
+        z_min = obstacle.get("z_min")
+        z_max = obstacle.get("z_max")
+        if z_min is not None and z_max is not None:
+            z_min = float(z_min)
+            z_max = float(z_max)
+            if z_max < float(z_min_m) or z_min > float(z_max_m):
+                continue
+        corner_inside = any(_point_in_polygon_xy(corner, polygon_points) for corner in square_points)
+        center_inside = _point_in_polygon_xy(center_xy, polygon_points)
+        obstacle_vertex_inside_square = any(_point_square_distance_m(vertex) <= 0.0 for vertex in polygon_points)
+        intersects = bool(corner_inside or center_inside or obstacle_vertex_inside_square)
+        if intersects:
+            distance_m = 0.0
+        else:
+            distances = []
+            for corner in square_points:
+                boundary_distance = _point_polygon_boundary_distance_xy(corner, polygon_points)
+                if boundary_distance is not None:
+                    distances.append(float(boundary_distance))
+            for vertex in polygon_points:
+                distances.append(_point_square_distance_m(vertex))
+            if not distances:
+                continue
+            distance_m = float(min(distances))
+        min_clearance = distance_m if min_clearance is None else min(min_clearance, distance_m)
+        if intersects:
+            collision_labels.append(str(obstacle.get("object_name")))
+            collision_types.append(str(obstacle.get("category_hint")))
+    return min_clearance, collision_labels, collision_types
+
+
+def _room_safe_core_xy(
+    metadata,
+    room_record,
+    grid_resolution=18,
+    random_samples=160,
+    seed=0,
+):
+    room_name = str((room_record or {}).get("name"))
+    polygon_points = _xy_polygon_points(room_record, "floor_polygon_world_xy")
+    if len(polygon_points) < 3:
+        return _room_metadata_centroid_xy(room_record), {"method": "metadata_centroid_fallback"}
+    min_x = min(point[0] for point in polygon_points)
+    max_x = max(point[0] for point in polygon_points)
+    min_y = min(point[1] for point in polygon_points)
+    max_y = max(point[1] for point in polygon_points)
+    room_obstacles = _find_room_obstacles(metadata, room_name)
+    rng = random.Random(f"{int(seed)}::{room_name}::safe_core")
+    candidates = []
+    grid_resolution = max(3, int(grid_resolution))
+    for ix in range(grid_resolution):
+        for iy in range(grid_resolution):
+            x = min_x + (max_x - min_x) * ((ix + 0.5) / float(grid_resolution))
+            y = min_y + (max_y - min_y) * ((iy + 0.5) / float(grid_resolution))
+            candidates.append((float(x), float(y), "grid"))
+    for _ in range(max(0, int(random_samples))):
+        candidates.append((float(rng.uniform(min_x, max_x)), float(rng.uniform(min_y, max_y)), "random"))
+
+    best = None
+    rejected = Counter()
+    for x, y, source in candidates:
+        point_xy = (x, y)
+        if not _point_in_polygon_xy(point_xy, polygon_points):
+            rejected["outside_room_polygon"] += 1
+            continue
+        wall_clearance = _point_polygon_clearance_xy(point_xy, polygon_points, radius_m=0.0)
+        obstacle_clearance = _point_clearance_to_obstacles_m(room_obstacles, point_xy)
+        if wall_clearance is None:
+            rejected["missing_wall_clearance"] += 1
+            continue
+        if obstacle_clearance is not None and obstacle_clearance <= 0.0:
+            rejected["inside_obstacle"] += 1
+            continue
+        # This approximates a Voronoi/medial-axis preference: maximize clearance to
+        # the closest blocking boundary, with a small bias toward wall clearance.
+        safe_clearance = min(float(wall_clearance), float("inf") if obstacle_clearance is None else float(obstacle_clearance))
+        score = float(safe_clearance) + 0.15 * float(wall_clearance)
+        row = {
+            "xy": [float(x), float(y)],
+            "score": float(score),
+            "wall_clearance_m": float(wall_clearance),
+            "obstacle_clearance_m": None if obstacle_clearance is None else float(obstacle_clearance),
+            "source": source,
+        }
+        if best is None or row["score"] > best["score"]:
+            best = row
+    if best is None:
+        return _room_metadata_centroid_xy(room_record), {
+            "method": "metadata_centroid_fallback",
+            "rejected_counts": dict(sorted(rejected.items())),
+        }
+    return (float(best["xy"][0]), float(best["xy"][1])), {
+        "method": "clearance_sampled_safe_core",
+        "grid_resolution": int(grid_resolution),
+        "random_samples": int(random_samples),
+        "candidate_count": len(candidates),
+        "rejected_counts": dict(sorted(rejected.items())),
+        **best,
+    }
+
+
+def _is_rug_obstacle(obstacle):
+    text = " ".join(
+        [
+            str((obstacle or {}).get("object_name") or ""),
+            str((obstacle or {}).get("category_hint") or ""),
+            " ".join(str(item) for item in ((obstacle or {}).get("semantic_tags") or [])),
+        ]
+    ).lower()
+    return "rugfactory" in text or "rug" in text or "carpet" in text
+
+
+def _rug_support_surface_row(obstacle, support_margin_m):
+    polygon_points = _xy_polygon_points(obstacle, "footprint_world_xy")
+    if len(polygon_points) < 3:
+        return None
+    return {
+        "type": "rug",
+        "object_name": obstacle.get("object_name"),
+        "room": obstacle.get("room"),
+        "footprint_world_xy": [[float(x), float(y)] for x, y in polygon_points],
+        "z_min": obstacle.get("z_min"),
+        "z_max": obstacle.get("z_max"),
+        "support_margin_m": float(support_margin_m),
+    }
+
+
+def _support_surface_stay_on_report(spawn_pose, transformed_frames):
+    support = (spawn_pose or {}).get("support_surface") or {}
+    if str(support.get("type") or "") != "rug":
+        return None
+    polygon_points = _xy_polygon_points(support, "footprint_world_xy")
+    if len(polygon_points) < 3:
+        return {
+            "support_type": "rug",
+            "support_object_name": support.get("object_name"),
+            "valid": False,
+            "reason": "support_surface_missing_polygon",
+        }
+    margin_m = float(support.get("support_margin_m", 0.0) or 0.0)
+    outside_frames = []
+    min_clearance_m = None
+    min_clearance_frame = None
+    for frame in transformed_frames or []:
+        frame_index = int(frame.get("frame_index", 0))
+        point_xy = (float(frame["world_x_m"]), float(frame["world_y_m"]))
+        clearance_m = _point_polygon_clearance_xy(point_xy, polygon_points, radius_m=margin_m)
+        if min_clearance_m is None or float(clearance_m) < float(min_clearance_m):
+            min_clearance_m = float(clearance_m)
+            min_clearance_frame = frame_index
+        if clearance_m < 0.0:
+            outside_frames.append(frame_index)
+    return {
+        "support_type": "rug",
+        "support_object_name": support.get("object_name"),
+        "valid": len(outside_frames) == 0,
+        "reason": None if len(outside_frames) == 0 else "trajectory_leaves_rug_support_surface",
+        "support_margin_m": margin_m,
+        "min_support_clearance_m": min_clearance_m,
+        "min_support_clearance_frame": min_clearance_frame,
+        "outside_support_frame_indices": outside_frames[:50],
+        "outside_support_frame_count": len(outside_frames),
+    }
+
+
+def _point_clearance_to_room_boundary_m(room_poly, point_xy):
+    if room_poly is None or room_poly.is_empty:
+        return None
+    try:
+        polygon_points = list(room_poly.exterior.coords)
+    except Exception:
+        return None
+    clearance = _point_polygon_clearance_xy(point_xy, polygon_points, radius_m=0.0)
+    if clearance is None or clearance < 0.0:
+        return None
+    return float(clearance)
 
 
 def _room_centroid_xy(room_poly):
     centroid = room_poly.centroid
     return (float(centroid.x), float(centroid.y))
+
+
+def _room_metadata_centroid_xy(room_record):
+    polygon = _xy_polygon_points(room_record, "floor_polygon_world_xy")
+    points = []
+    for x, y in polygon:
+        if math.isfinite(x) and math.isfinite(y):
+            points.append((float(x), float(y)))
+    if points:
+        return (
+            sum(point[0] for point in points) / float(len(points)),
+            sum(point[1] for point in points) / float(len(points)),
+        )
+
+    bbox = room_record.get("bbox") or {}
+    min_xy = bbox.get("min") or bbox.get("min_xyz") or bbox.get("min_xy")
+    max_xy = bbox.get("max") or bbox.get("max_xyz") or bbox.get("max_xy")
+    if (
+        isinstance(min_xy, (list, tuple))
+        and isinstance(max_xy, (list, tuple))
+        and len(min_xy) >= 2
+        and len(max_xy) >= 2
+    ):
+        return (
+            0.5 * (float(min_xy[0]) + float(max_xy[0])),
+            0.5 * (float(min_xy[1]) + float(max_xy[1])),
+        )
+    return None
+
+
+def _angle_diff_deg(left_deg, right_deg):
+    return abs((float(left_deg) - float(right_deg) + 180.0) % 360.0 - 180.0)
+
+
+def _spawn_yaw_priority_score(
+    metadata,
+    spawn_pose,
+    mode="room_center",
+    near_wall_m=1.0,
+    bedlam_forward_yaw_offset_deg=0.0,
+):
+    mode = str(mode or "none").strip().lower()
+    if mode in ("none", "off", "disabled"):
+        return 0.0, {"enabled": False}
+    position = spawn_pose.get("position_xyz") or []
+    if len(position) < 2:
+        return 0.0, {"enabled": False, "reason": "missing_spawn_position"}
+    room_name = str(spawn_pose.get("room"))
+    room_record = _find_room(metadata, room_name)
+    if room_record is None:
+        return 0.0, {"enabled": False, "reason": "missing_room_record"}
+    room_poly = _room_polygon(room_record)
+    spawn_xy = (float(position[0]), float(position[1]))
+    center_xy, safe_core_report = _room_safe_core_xy(metadata, room_record)
+    if center_xy is None and room_poly is not None and not room_poly.is_empty:
+        center_xy = _room_centroid_xy(room_poly)
+    if center_xy is None:
+        return 0.0, {"enabled": False, "reason": "missing_center"}
+    yaw_deg = math.degrees(float(spawn_pose.get("yaw") or 0.0))
+    desired_yaw_deg = math.degrees(
+        math.atan2(float(center_xy[1]) - float(spawn_xy[1]), float(center_xy[0]) - float(spawn_xy[0]))
+    ) + float(bedlam_forward_yaw_offset_deg)
+    yaw_error_deg = _angle_diff_deg(yaw_deg, desired_yaw_deg)
+    wall_clearance_m = _point_clearance_to_room_boundary_m(room_poly, spawn_xy)
+    near_wall_weight = 1.0
+    if wall_clearance_m is not None and float(near_wall_m) > 1e-6:
+        near_wall_weight = max(0.0, min(1.0, (float(near_wall_m) - float(wall_clearance_m)) / float(near_wall_m)))
+    direction_score = 1.0 - min(180.0, float(yaw_error_deg)) / 180.0
+    score = float(direction_score) * (0.25 + 0.75 * float(near_wall_weight))
+    return score, {
+        "enabled": True,
+        "mode": mode,
+        "room": room_name,
+        "spawn_xy": [float(spawn_xy[0]), float(spawn_xy[1])],
+        "center_xy": [float(center_xy[0]), float(center_xy[1])],
+        "center_target": "safe_core",
+        "safe_core_report": safe_core_report,
+        "yaw_deg": float(yaw_deg),
+        "desired_yaw_deg": float(desired_yaw_deg),
+        "yaw_error_deg": float(yaw_error_deg),
+        "wall_clearance_m": None if wall_clearance_m is None else float(wall_clearance_m),
+        "near_wall_m": float(near_wall_m),
+        "near_wall_weight": float(near_wall_weight),
+        "score": float(score),
+    }
 
 
 def _motion_path_metrics_from_payload(payload):
@@ -613,14 +1299,13 @@ def _camera_proxy_for_room(metadata, room_name):
     room_record = _find_room(metadata, room_name)
     if room_record is None:
         return None
-    room_poly = _room_polygon(room_record)
-    if room_poly is None or room_poly.is_empty:
+    proxy_xy = _room_metadata_centroid_xy(room_record)
+    if proxy_xy is None:
         return None
-    point = room_poly.representative_point()
     return {
-        "proxy_type": "room_representative_point",
+        "proxy_type": "room_metadata_centroid",
         "room": room_name,
-        "position_xy_m": [float(point.x), float(point.y)],
+        "position_xy_m": [float(proxy_xy[0]), float(proxy_xy[1])],
         "floor_z_m": float(room_record.get("floor_z") or 0.0),
     }
 
@@ -1049,6 +1734,10 @@ def _post_select_spatial_dedup(
     enable_spatial_dedup=False,
     spatial_dedup_xy_threshold_m=0.4,
     spatial_dedup_report_only=False,
+    max_rug_support_reuse=0,
+    max_multi_human_per_room=0,
+    max_selected_motion_usage_per_manifest=0,
+    max_selected_identity_usage_per_manifest=0,
 ):
     report = {
         "enabled": bool(enable_spatial_dedup),
@@ -1062,6 +1751,10 @@ def _post_select_spatial_dedup(
         "removed_miniscenes": [],
         "kept_miniscenes": [],
         "backfill_added_miniscenes": [],
+        "backfill_skipped_rug_reuse_miniscenes": [],
+        "backfill_skipped_room_cap_miniscenes": [],
+        "backfill_skipped_motion_cap_miniscenes": [],
+        "backfill_skipped_identity_cap_miniscenes": [],
     }
     if not enable_spatial_dedup:
         return list(selected_scenes), report
@@ -1120,12 +1813,65 @@ def _post_select_spatial_dedup(
 
     target_count = len(selected_scenes)
     selected_ids = {scene.get("miniscene_id") for scene in deduped_scenes}
+    room_counts = Counter(scene.get("room") for scene in deduped_scenes)
+    motion_counts = Counter(
+        _normalize_motion_id(human.get("motion_id"))
+        for scene in deduped_scenes
+        for human in scene.get("humans", [])
+    )
+    identity_counts = Counter(
+        _motion_identity(human.get("motion_id"))
+        for scene in deduped_scenes
+        for human in scene.get("humans", [])
+    )
     for candidate in sorted(candidate_scenes, key=_scene_quality_tuple, reverse=True):
         if len(deduped_scenes) >= target_count:
             break
         candidate_id = candidate.get("miniscene_id")
         if candidate_id in selected_ids:
             continue
+        candidate_room = candidate.get("room")
+        if (
+            int(max_multi_human_per_room or 0) > 0
+            and room_counts[candidate_room] >= int(max_multi_human_per_room)
+        ):
+            report["backfill_skipped_room_cap_miniscenes"].append(candidate_id)
+            continue
+        candidate_motion_counts = Counter(
+            _normalize_motion_id(human.get("motion_id"))
+            for human in candidate.get("humans", [])
+        )
+        candidate_identity_counts = Counter(
+            _motion_identity(human.get("motion_id"))
+            for human in candidate.get("humans", [])
+        )
+        if int(max_selected_motion_usage_per_manifest or 0) > 0 and any(
+            motion_counts[motion_id] + count > int(max_selected_motion_usage_per_manifest)
+            for motion_id, count in candidate_motion_counts.items()
+        ):
+            report["backfill_skipped_motion_cap_miniscenes"].append(candidate_id)
+            continue
+        if int(max_selected_identity_usage_per_manifest or 0) > 0 and any(
+            identity_counts[identity_id] + count > int(max_selected_identity_usage_per_manifest)
+            for identity_id, count in candidate_identity_counts.items()
+        ):
+            report["backfill_skipped_identity_cap_miniscenes"].append(candidate_id)
+            continue
+        if int(max_rug_support_reuse or 0) > 0:
+            selected_rug_counts = Counter(
+                signature
+                for scene in deduped_scenes
+                for signature in _rug_support_signatures_from_humans(scene.get("humans", []))
+            )
+            candidate_rug_signatures = _rug_support_signatures_from_humans(
+                candidate.get("humans", [])
+            )
+            if any(
+                selected_rug_counts[signature] >= int(max_rug_support_reuse)
+                for signature in candidate_rug_signatures
+            ):
+                report["backfill_skipped_rug_reuse_miniscenes"].append(candidate_id)
+                continue
         duplicate = False
         for existing in deduped_scenes:
             similarity = _scene_is_spatial_duplicate(
@@ -1140,6 +1886,9 @@ def _post_select_spatial_dedup(
             continue
         deduped_scenes.append(candidate)
         selected_ids.add(candidate_id)
+        room_counts[candidate_room] += 1
+        motion_counts.update(candidate_motion_counts)
+        identity_counts.update(candidate_identity_counts)
         report["backfill_added_miniscenes"].append(candidate_id)
     report["scene_count_after_backfill"] = int(len(deduped_scenes))
     return deduped_scenes, report
@@ -1297,6 +2046,11 @@ def _build_augmented_metadata(
     free_space_sampling_seed=0,
     min_spawn_wall_clearance_m=MIN_HUMAN_WALL_CLEARANCE_M,
     min_spawn_obstacle_clearance_m=MIN_HUMAN_OBSTACLE_CLEARANCE_M,
+    enable_rug_spawn_surfaces=False,
+    rug_spawn_samples_per_surface=1,
+    rug_support_margin_m=CAPSULE_RADIUS_M,
+    add_center_facing_yaws=False,
+    bedlam_forward_yaw_offset_deg=0.0,
 ):
     augmented = copy.deepcopy(metadata)
     original_spawn_poses = list(augmented.get("spawn_poses", []))
@@ -1305,33 +2059,46 @@ def _build_augmented_metadata(
         room_template_spawns[str(spawn_pose.get("room"))].append((index, spawn_pose))
 
     extra_spawn_poses = []
+    rug_spawn_poses = []
     rejected_extra_samples = Counter()
+    rejected_rug_samples = Counter()
     extra_sample_rows = []
+    rug_sample_rows = []
+    safe_core_by_room = {}
+    selected_free_space_min_distance_by_room = {}
     rng = random.Random(int(free_space_sampling_seed))
     extra_free_space_spawn_samples = max(0, int(extra_free_space_spawn_samples))
     if extra_free_space_spawn_samples > 0:
         for room_record in augmented.get("rooms", []):
             room_name = str(room_record.get("name"))
-            room_poly = _room_polygon(room_record)
-            if room_poly is None or room_poly.is_empty:
+            room_polygon_points = _xy_polygon_points(room_record, "floor_polygon_world_xy")
+            if len(room_polygon_points) < 3:
                 continue
+            safe_core_xy, safe_core_report = _room_safe_core_xy(
+                augmented,
+                room_record,
+                seed=free_space_sampling_seed,
+            )
+            safe_core_by_room[room_name] = safe_core_report
             room_obstacles = _find_room_obstacles(augmented, room_name)
-            min_x, min_y, max_x, max_y = room_poly.bounds
+            min_x = min(point[0] for point in room_polygon_points)
+            max_x = max(point[0] for point in room_polygon_points)
+            min_y = min(point[1] for point in room_polygon_points)
+            max_y = max(point[1] for point in room_polygon_points)
             attempts = 0
-            accepted = 0
+            candidates = []
             max_attempts = max(100, int(extra_free_space_spawn_samples) * 40)
             templates = room_template_spawns.get(room_name, [])
-            while accepted < extra_free_space_spawn_samples and attempts < max_attempts:
+            while attempts < max_attempts:
                 attempts += 1
                 point_xy = (
                     float(rng.uniform(min_x, max_x)),
                     float(rng.uniform(min_y, max_y)),
                 )
-                point = Point(point_xy)
-                if not room_poly.covers(point):
+                if not _point_in_polygon_xy(point_xy, room_polygon_points):
                     rejected_extra_samples["outside_room_polygon"] += 1
                     continue
-                wall_clearance = _point_clearance_to_room_boundary_m(room_poly, point_xy)
+                wall_clearance = _point_polygon_clearance_xy(point_xy, room_polygon_points, radius_m=0.0)
                 if wall_clearance is None or wall_clearance < float(min_spawn_wall_clearance_m):
                     rejected_extra_samples["wall_clearance"] += 1
                     continue
@@ -1342,6 +2109,72 @@ def _build_augmented_metadata(
                 ):
                     rejected_extra_samples["obstacle_clearance"] += 1
                     continue
+                safe_clearance = min(
+                    float(wall_clearance),
+                    float("inf") if obstacle_clearance is None else float(obstacle_clearance),
+                )
+                safe_core_distance = (
+                    0.0
+                    if safe_core_xy is None
+                    else float(math.hypot(point_xy[0] - safe_core_xy[0], point_xy[1] - safe_core_xy[1]))
+                )
+                candidates.append(
+                    {
+                        "point_xy": point_xy,
+                        "wall_clearance_m": wall_clearance,
+                        "obstacle_clearance_m": obstacle_clearance,
+                        "safe_clearance_m": safe_clearance,
+                        "safe_core_distance_m": safe_core_distance,
+                        "score": float(safe_clearance) - 0.05 * safe_core_distance,
+                    }
+                )
+            candidates.sort(
+                key=lambda row: (
+                    -float(row["score"]),
+                    -float(row["safe_clearance_m"]),
+                    float(row["safe_core_distance_m"]),
+                )
+            )
+            # Keep the high-clearance seed, then spread the remaining samples
+            # over the valid region. Taking the top-N clearance candidates
+            # concentrates every spawn around the same room safe core.
+            selected_candidates = []
+            remaining_candidates = list(candidates)
+            if remaining_candidates and extra_free_space_spawn_samples > 0:
+                selected_candidates.append(remaining_candidates.pop(0))
+            while remaining_candidates and len(selected_candidates) < extra_free_space_spawn_samples:
+                best_index = max(
+                    range(len(remaining_candidates)),
+                    key=lambda index: (
+                        min(
+                            math.hypot(
+                                remaining_candidates[index]["point_xy"][0] - selected["point_xy"][0],
+                                remaining_candidates[index]["point_xy"][1] - selected["point_xy"][1],
+                            )
+                            for selected in selected_candidates
+                        ),
+                        float(remaining_candidates[index]["score"]),
+                        float(remaining_candidates[index]["safe_clearance_m"]),
+                    ),
+                )
+                selected_candidates.append(remaining_candidates.pop(best_index))
+            if len(selected_candidates) > 1:
+                selected_free_space_min_distance_by_room[room_name] = min(
+                    math.hypot(
+                        left["point_xy"][0] - right["point_xy"][0],
+                        left["point_xy"][1] - right["point_xy"][1],
+                    )
+                    for left_index, left in enumerate(selected_candidates)
+                    for right in selected_candidates[left_index + 1:]
+                )
+            else:
+                selected_free_space_min_distance_by_room[room_name] = None
+
+            accepted = 0
+            for candidate in selected_candidates:
+                point_xy = candidate["point_xy"]
+                wall_clearance = candidate["wall_clearance_m"]
+                obstacle_clearance = candidate["obstacle_clearance_m"]
                 if templates:
                     template_index, template_spawn = templates[accepted % len(templates)]
                     spawn_yaw = float(template_spawn.get("yaw") or 0.0)
@@ -1369,6 +2202,8 @@ def _build_augmented_metadata(
                         "template_spawn_index": template_index,
                         "wall_clearance_m": wall_clearance,
                         "obstacle_clearance_m": obstacle_clearance,
+                        "safe_clearance_m": candidate["safe_clearance_m"],
+                        "safe_core_distance_m": candidate["safe_core_distance_m"],
                     },
                 }
                 extra_spawn_poses.append(row)
@@ -1379,34 +2214,140 @@ def _build_augmented_metadata(
                         "yaw": float(spawn_yaw),
                         "wall_clearance_m": wall_clearance,
                         "obstacle_clearance_m": obstacle_clearance,
+                        "safe_clearance_m": candidate["safe_clearance_m"],
+                        "safe_core_distance_m": candidate["safe_core_distance_m"],
                         "template_spawn_index": template_index,
                     }
                 )
                 accepted += 1
             rejected_extra_samples[f"{room_name}__attempts"] += attempts
             rejected_extra_samples[f"{room_name}__accepted"] += accepted
+            rejected_extra_samples[f"{room_name}__valid_candidate_pool"] += len(candidates)
 
-    base_spawn_poses = list(original_spawn_poses) + list(extra_spawn_poses)
+    if bool(enable_rug_spawn_surfaces):
+        rug_sample_count = max(1, int(rug_spawn_samples_per_surface or 1))
+        for obstacle in augmented.get("obstacles", []):
+            if not _is_rug_obstacle(obstacle):
+                continue
+            support = _rug_support_surface_row(obstacle, rug_support_margin_m)
+            if support is None:
+                rejected_rug_samples["missing_polygon"] += 1
+                continue
+            polygon_points = _xy_polygon_points(support, "footprint_world_xy")
+            min_x = min(point[0] for point in polygon_points)
+            max_x = max(point[0] for point in polygon_points)
+            min_y = min(point[1] for point in polygon_points)
+            max_y = max(point[1] for point in polygon_points)
+            candidates = [
+                ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5),
+            ]
+            attempts = 0
+            while len(candidates) < rug_sample_count and attempts < rug_sample_count * 60:
+                attempts += 1
+                candidates.append(
+                    (
+                        float(rng.uniform(min_x, max_x)),
+                        float(rng.uniform(min_y, max_y)),
+                    )
+                )
+            accepted = 0
+            for point_xy in candidates:
+                if accepted >= rug_sample_count:
+                    break
+                clearance_m = _point_polygon_clearance_xy(
+                    point_xy,
+                    polygon_points,
+                    radius_m=float(rug_support_margin_m),
+                )
+                if clearance_m is None or clearance_m < 0.0:
+                    rejected_rug_samples["support_margin_clearance"] += 1
+                    continue
+                position_z = float(support.get("z_max") or support.get("z_min") or 0.0)
+                row = {
+                    "room": obstacle.get("room"),
+                    "position_xyz": [float(point_xy[0]), float(point_xy[1]), position_z],
+                    "yaw": 0.0,
+                    "target_object": obstacle.get("object_name"),
+                    "activity_hint": "standing_on_rug",
+                    "pose_type": "standing",
+                    "source": "rug_surface_augmented",
+                    "support_surface": support,
+                    "augmentation": {
+                        "type": "rug_surface_spawn",
+                        "support_object_name": obstacle.get("object_name"),
+                        "support_clearance_m": float(clearance_m),
+                    },
+                }
+                rug_spawn_poses.append(row)
+                rug_sample_rows.append(
+                    {
+                        "room": obstacle.get("room"),
+                        "support_object_name": obstacle.get("object_name"),
+                        "position_xy": [float(point_xy[0]), float(point_xy[1])],
+                        "position_z": position_z,
+                        "support_clearance_m": float(clearance_m),
+                    }
+                )
+                accepted += 1
+            rejected_rug_samples[f"{obstacle.get('object_name')}__accepted"] += accepted
+
+    base_spawn_poses = list(original_spawn_poses) + list(extra_spawn_poses) + list(rug_spawn_poses)
     yaw_offsets_deg = _parse_spawn_yaw_sweep_deg(spawn_yaw_sweep_deg)
     augmented_spawn_poses = []
     yaw_augmented_rows = []
     for base_index, spawn_pose in enumerate(base_spawn_poses):
         base_yaw = float(spawn_pose.get("yaw") or 0.0)
-        for yaw_offset_deg in yaw_offsets_deg:
+        yaw_values = [(float(yaw_offset_deg), float(base_yaw + math.radians(float(yaw_offset_deg))), "yaw_sweep") for yaw_offset_deg in yaw_offsets_deg]
+        if bool(add_center_facing_yaws):
+            room_record = _find_room(augmented, spawn_pose.get("room"))
+            room_name = str(spawn_pose.get("room"))
+            center_xy = None
+            if room_record is not None:
+                safe_core_report = safe_core_by_room.get(room_name)
+                if safe_core_report and safe_core_report.get("xy"):
+                    center_xy = (
+                        float(safe_core_report["xy"][0]),
+                        float(safe_core_report["xy"][1]),
+                    )
+                else:
+                    center_xy, safe_core_report = _room_safe_core_xy(
+                        augmented,
+                        room_record,
+                        seed=free_space_sampling_seed,
+                    )
+                    safe_core_by_room.setdefault(room_name, safe_core_report)
+            if center_xy is None and room_record is not None:
+                center_xy = _room_metadata_centroid_xy(room_record)
+            position = spawn_pose.get("position_xyz") or []
+            if center_xy is not None and len(position) >= 2:
+                center_yaw_rad = math.atan2(float(center_xy[1]) - float(position[1]), float(center_xy[0]) - float(position[0]))
+                center_yaw_rad += math.radians(float(bedlam_forward_yaw_offset_deg))
+                for offset_deg in (0.0, -25.0, 25.0):
+                    yaw_values.append((float(offset_deg), float(center_yaw_rad + math.radians(offset_deg)), "center_facing_yaw"))
+        deduped_yaw_values = []
+        seen_yaw_bins = set()
+        for yaw_offset_deg, final_yaw_rad, source_type in yaw_values:
+            yaw_bin = int(round((math.degrees(float(final_yaw_rad)) % 360.0) / 5.0))
+            if yaw_bin in seen_yaw_bins:
+                continue
+            seen_yaw_bins.add(yaw_bin)
+            deduped_yaw_values.append((yaw_offset_deg, final_yaw_rad, source_type))
+        for yaw_offset_deg, final_yaw_rad, source_type in deduped_yaw_values:
             if abs(float(yaw_offset_deg)) < 1e-9:
                 new_spawn = copy.deepcopy(spawn_pose)
+                new_spawn["yaw"] = float(final_yaw_rad)
             else:
                 new_spawn = copy.deepcopy(spawn_pose)
-                new_spawn["yaw"] = float(base_yaw + math.radians(float(yaw_offset_deg)))
-                augmentation = dict(new_spawn.get("augmentation") or {})
-                augmentation.update(
-                    {
-                        "type": "yaw_sweep",
-                        "base_spawn_index": int(base_index),
-                        "yaw_offset_deg": float(yaw_offset_deg),
-                    }
-                )
-                new_spawn["augmentation"] = augmentation
+                new_spawn["yaw"] = float(final_yaw_rad)
+            augmentation = dict(new_spawn.get("augmentation") or {})
+            augmentation.update(
+                {
+                    "type": str(source_type),
+                    "base_spawn_index": int(base_index),
+                    "yaw_offset_deg": float(yaw_offset_deg),
+                }
+            )
+            new_spawn["augmentation"] = augmentation
             augmented_spawn_poses.append(new_spawn)
             yaw_augmented_rows.append(
                 {
@@ -1416,6 +2357,7 @@ def _build_augmented_metadata(
                     "yaw_offset_deg": float(yaw_offset_deg),
                     "final_yaw_rad": float(new_spawn.get("yaw") or 0.0),
                     "source": new_spawn.get("source"),
+                    "yaw_source_type": str(source_type),
                 }
             )
     augmented["spawn_poses"] = augmented_spawn_poses
@@ -1423,14 +2365,24 @@ def _build_augmented_metadata(
         "original_spawn_pose_count": len(original_spawn_poses),
         "extra_free_space_spawn_samples_requested": int(extra_free_space_spawn_samples),
         "extra_free_space_spawn_samples_generated": len(extra_spawn_poses),
+        "free_space_sampling_strategy": "highest_clearance_seed_then_farthest_point",
+        "selected_free_space_min_distance_by_room": selected_free_space_min_distance_by_room,
+        "rug_spawn_surfaces_enabled": bool(enable_rug_spawn_surfaces),
+        "rug_spawn_samples_per_surface": int(rug_spawn_samples_per_surface),
+        "rug_support_margin_m": float(rug_support_margin_m),
+        "rug_spawn_pose_count": len(rug_spawn_poses),
         "base_spawn_pose_count_before_yaw_sweep": len(base_spawn_poses),
         "yaw_offsets_deg": [float(item) for item in yaw_offsets_deg],
+        "add_center_facing_yaws": bool(add_center_facing_yaws),
         "augmented_spawn_pose_count": len(augmented_spawn_poses),
         "free_space_sampling_seed": int(free_space_sampling_seed),
         "min_spawn_wall_clearance_m": float(min_spawn_wall_clearance_m),
         "min_spawn_obstacle_clearance_m": float(min_spawn_obstacle_clearance_m),
         "extra_sample_rejection_counts": dict(sorted(rejected_extra_samples.items())),
+        "rug_sample_rejection_counts": dict(sorted(rejected_rug_samples.items())),
+        "safe_core_by_room": safe_core_by_room,
         "extra_sample_rows": extra_sample_rows,
+        "rug_sample_rows": rug_sample_rows,
         "yaw_augmented_rows": yaw_augmented_rows[:200],
     }
     return augmented, report
@@ -1440,6 +2392,10 @@ def _ordered_spawn_indices_for_motion(
     metadata,
     motion_id,
     placement_search_seed=0,
+    spawn_yaw_prior_mode="room_center",
+    spawn_yaw_near_wall_m=1.0,
+    spawn_yaw_prior_top_k_per_room=12,
+    bedlam_forward_yaw_offset_deg=0.0,
 ):
     grouped = defaultdict(list)
     for spawn_index, spawn_pose in enumerate(metadata.get("spawn_poses", [])):
@@ -1450,6 +2406,25 @@ def _ordered_spawn_indices_for_motion(
     for room_name in room_names:
         room_indices = list(grouped[room_name])
         rng.shuffle(room_indices)
+        if str(spawn_yaw_prior_mode or "none").strip().lower() not in ("none", "off", "disabled"):
+            ranked_indices = sorted(
+                room_indices,
+                key=lambda spawn_index: (
+                    -_spawn_yaw_priority_score(
+                        metadata,
+                        metadata["spawn_poses"][spawn_index],
+                        mode=spawn_yaw_prior_mode,
+                        near_wall_m=spawn_yaw_near_wall_m,
+                        bedlam_forward_yaw_offset_deg=bedlam_forward_yaw_offset_deg,
+                    )[0],
+                    spawn_index,
+                ),
+            )
+            top_k = max(0, int(spawn_yaw_prior_top_k_per_room or 0))
+            priority_indices = ranked_indices[:top_k]
+            priority_set = set(priority_indices)
+            # Keep the pre-existing randomized order for the long tail so the prior cannot starve rooms/yaws.
+            room_indices = list(priority_indices) + [index for index in room_indices if index not in priority_set]
         grouped[room_name] = room_indices
     max_len = max((len(indices) for indices in grouped.values()), default=0)
     for i in range(max_len):
@@ -1726,6 +2701,7 @@ def _single_pair_row(evaluation, spawn_index, motion_root_path):
         "pass": bool(trajectory_result["pass"]),
         "reasons": list(trajectory_result["reasons"]),
         "collision_objects": list(trajectory_result.get("collisions", [])),
+        "support_surface_stay_on_report": trajectory_result.get("support_surface_stay_on_report"),
         "trajectory_stats": _trajectory_stats(trajectory_result),
     }
 
@@ -1744,11 +2720,34 @@ def _build_single_pair_cache(
     max_valid_placements_per_motion=0,
     max_valid_placements_per_room=0,
     placement_search_seed=0,
+    spawn_yaw_prior_mode="room_center",
+    spawn_yaw_near_wall_m=1.0,
+    spawn_yaw_prior_top_k_per_room=12,
+    bedlam_forward_yaw_offset_deg=0.0,
+    interhuman_shape="root_xy",
+    smplx_skeleton_cache_dir=None,
+    smplx_model_dir=DEFAULT_SMPLX_MODEL_DIR,
+    npz_root=DEFAULT_BEDLAM_NPZ_ROOT,
+    npz_trans_ground_axes=DEFAULT_NPZ_TRANS_GROUND_AXES,
+    smplx_skeleton_batch_size=256,
 ):
     motion_payloads = []
+    skeleton_payloads_by_motion_id = {}
     for motion_root_path in motion_root_paths:
         payload = _load_motion_root_json(motion_root_path)
         motion_payloads.append((Path(motion_root_path), payload))
+        if str(interhuman_shape) == "smplx_skeleton":
+            motion_id = _motion_id_from_payload(payload, fallback_path=motion_root_path)
+            skeleton_payloads_by_motion_id[_normalize_motion_id(motion_id)] = (
+                _load_or_export_smplx_collision_skeleton(
+                    motion_id,
+                    smplx_skeleton_cache_dir,
+                    npz_root=npz_root,
+                    smplx_model_dir=smplx_model_dir,
+                    npz_trans_ground_axes=npz_trans_ground_axes,
+                    batch_size=smplx_skeleton_batch_size,
+                )
+            )
 
     all_results = []
     valid_by_room = defaultdict(list)
@@ -1760,6 +2759,10 @@ def _build_single_pair_cache(
             metadata,
             motion_id,
             placement_search_seed=placement_search_seed,
+            spawn_yaw_prior_mode=spawn_yaw_prior_mode,
+            spawn_yaw_near_wall_m=spawn_yaw_near_wall_m,
+            spawn_yaw_prior_top_k_per_room=spawn_yaw_prior_top_k_per_room,
+            bedlam_forward_yaw_offset_deg=bedlam_forward_yaw_offset_deg,
         )
         attempts_for_motion = 0
         valid_for_motion = 0
@@ -1784,7 +2787,25 @@ def _build_single_pair_cache(
                 break
             attempts_for_motion += 1
             evaluation = _evaluate_motion_root_pair(metadata, spawn_index, payload)
+            support_report = _support_surface_stay_on_report(
+                spawn_pose,
+                evaluation["trajectory_result"].get("transformed_frames", []),
+            )
+            if support_report is not None:
+                evaluation["trajectory_result"]["support_surface_stay_on_report"] = support_report
+                if not bool(support_report.get("valid", False)):
+                    evaluation["trajectory_result"]["pass"] = False
+                    reason = support_report.get("reason") or "trajectory_leaves_support_surface"
+                    evaluation["trajectory_result"].setdefault("reasons", []).append(str(reason))
             row = _single_pair_row(evaluation, spawn_index, motion_root_path)
+            _spawn_yaw_score, spawn_yaw_report = _spawn_yaw_priority_score(
+                metadata,
+                spawn_pose,
+                mode=spawn_yaw_prior_mode,
+                near_wall_m=spawn_yaw_near_wall_m,
+                bedlam_forward_yaw_offset_deg=bedlam_forward_yaw_offset_deg,
+            )
+            row["spawn_yaw_priority"] = spawn_yaw_report
             all_results.append(row)
             if row["pass"]:
                 valid_by_room[row["room"]].append(row)
@@ -1795,6 +2816,13 @@ def _build_single_pair_cache(
                     "transformed_frames": list(
                         evaluation["trajectory_result"].get("transformed_frames", [])
                     ),
+                    "transformed_skeleton_frames": _transform_skeleton_frames_to_spawn(
+                        skeleton_payloads_by_motion_id.get(
+                            _normalize_motion_id(motion_id),
+                            {},
+                        ).get("frames", []),
+                        spawn_pose,
+                    ) if str(interhuman_shape) == "smplx_skeleton" else [],
                     "row": row,
                 }
 
@@ -1806,9 +2834,23 @@ def _two_human_group_row(
     left_row,
     right_row,
     interhuman_mode,
+    interhuman_shape,
+    interhuman_capsule_radius_m,
     overlap_area=None,
     min_distance_m=None,
+    min_root_xy_distance_m=None,
+    min_capsule_distance_m=None,
+    capsule_clearance_m=None,
+    skeleton_distance_m=None,
+    skeleton_clearance_m=None,
+    skeleton_required_threshold_m=None,
+    skeleton_left_segment=None,
+    skeleton_right_segment=None,
     min_distance_frame_index=None,
+    min_distance_left_frame_index=None,
+    min_distance_right_frame_index=None,
+    min_distance_frame_offset=None,
+    interhuman_window_frames=None,
 ):
     left_motion = left_row["motion_id"]
     right_motion = right_row["motion_id"]
@@ -1836,15 +2878,49 @@ def _two_human_group_row(
             },
         ],
         "interhuman_mode": interhuman_mode,
+        "interhuman_shape": str(interhuman_shape),
+        "interhuman_capsule_radius_m": float(interhuman_capsule_radius_m),
         "interhuman_overlap_area_m2": None
         if overlap_area is None
         else float(overlap_area),
         "min_interhuman_distance_m": None
         if min_distance_m is None
         else float(min_distance_m),
+        "min_interhuman_root_xy_distance_m": None
+        if min_root_xy_distance_m is None
+        else float(min_root_xy_distance_m),
+        "min_interhuman_capsule_distance_m": None
+        if min_capsule_distance_m is None
+        else float(min_capsule_distance_m),
+        "capsule_clearance_m": None
+        if capsule_clearance_m is None
+        else float(capsule_clearance_m),
+        "min_interhuman_skeleton_distance_m": None
+        if skeleton_distance_m is None
+        else float(skeleton_distance_m),
+        "skeleton_clearance_m": None
+        if skeleton_clearance_m is None
+        else float(skeleton_clearance_m),
+        "skeleton_required_threshold_m": None
+        if skeleton_required_threshold_m is None
+        else float(skeleton_required_threshold_m),
+        "skeleton_left_segment": skeleton_left_segment,
+        "skeleton_right_segment": skeleton_right_segment,
         "min_interhuman_distance_frame_index": None
         if min_distance_frame_index is None
         else int(min_distance_frame_index),
+        "min_interhuman_distance_left_frame_index": None
+        if min_distance_left_frame_index is None
+        else int(min_distance_left_frame_index),
+        "min_interhuman_distance_right_frame_index": None
+        if min_distance_right_frame_index is None
+        else int(min_distance_right_frame_index),
+        "min_interhuman_distance_frame_offset": None
+        if min_distance_frame_offset is None
+        else int(min_distance_frame_offset),
+        "interhuman_window_frames": None
+        if interhuman_window_frames is None
+        else int(interhuman_window_frames),
         "pass": True,
         "reasons": [],
     }
@@ -1855,9 +2931,23 @@ def _failed_two_human_row(
     left_row,
     right_row,
     interhuman_mode,
+    interhuman_shape,
+    interhuman_capsule_radius_m,
     required_threshold_m,
     min_distance_m=None,
+    min_root_xy_distance_m=None,
+    min_capsule_distance_m=None,
+    capsule_clearance_m=None,
+    skeleton_distance_m=None,
+    skeleton_clearance_m=None,
+    skeleton_required_threshold_m=None,
+    skeleton_left_segment=None,
+    skeleton_right_segment=None,
     min_distance_frame_index=None,
+    min_distance_left_frame_index=None,
+    min_distance_right_frame_index=None,
+    min_distance_frame_offset=None,
+    interhuman_window_frames=None,
     overlap_area=None,
 ):
     left_motion = left_row["motion_id"]
@@ -1870,6 +2960,8 @@ def _failed_two_human_row(
     return {
         "room": room_name,
         "interhuman_mode": interhuman_mode,
+        "interhuman_shape": str(interhuman_shape),
+        "interhuman_capsule_radius_m": float(interhuman_capsule_radius_m),
         "human_a": {
             "spawn_index": left_spawn,
             "motion_id": left_motion,
@@ -1885,9 +2977,41 @@ def _failed_two_human_row(
         "min_interhuman_distance_m": None
         if min_distance_m is None
         else float(min_distance_m),
+        "min_interhuman_root_xy_distance_m": None
+        if min_root_xy_distance_m is None
+        else float(min_root_xy_distance_m),
+        "min_interhuman_capsule_distance_m": None
+        if min_capsule_distance_m is None
+        else float(min_capsule_distance_m),
+        "capsule_clearance_m": None
+        if capsule_clearance_m is None
+        else float(capsule_clearance_m),
+        "min_interhuman_skeleton_distance_m": None
+        if skeleton_distance_m is None
+        else float(skeleton_distance_m),
+        "skeleton_clearance_m": None
+        if skeleton_clearance_m is None
+        else float(skeleton_clearance_m),
+        "skeleton_required_threshold_m": None
+        if skeleton_required_threshold_m is None
+        else float(skeleton_required_threshold_m),
+        "skeleton_left_segment": skeleton_left_segment,
+        "skeleton_right_segment": skeleton_right_segment,
         "min_interhuman_distance_frame_index": None
         if min_distance_frame_index is None
         else int(min_distance_frame_index),
+        "min_interhuman_distance_left_frame_index": None
+        if min_distance_left_frame_index is None
+        else int(min_distance_left_frame_index),
+        "min_interhuman_distance_right_frame_index": None
+        if min_distance_right_frame_index is None
+        else int(min_distance_right_frame_index),
+        "min_interhuman_distance_frame_offset": None
+        if min_distance_frame_offset is None
+        else int(min_distance_frame_offset),
+        "interhuman_window_frames": None
+        if interhuman_window_frames is None
+        else int(interhuman_window_frames),
         "required_threshold_m": float(required_threshold_m),
         "distance_gap_m": distance_gap_m,
         "interhuman_overlap_area_m2": None
@@ -1909,6 +3033,16 @@ def _group_row_from_members(
     pair_metrics,
     interhuman_mode,
 ):
+    def _optional_float(value):
+        if value is None:
+            return None
+        return float(value)
+
+    def _optional_int(value):
+        if value is None:
+            return None
+        return int(value)
+
     sorted_members = sorted(
         member_rows,
         key=lambda row: (
@@ -1947,23 +3081,91 @@ def _group_row_from_members(
             for row in sorted_members
         ],
         "interhuman_mode": interhuman_mode,
+        "interhuman_shape": None
+        if min_pair_metric is None
+        else str(min_pair_metric.get("interhuman_shape")),
+        "interhuman_capsule_radius_m": None
+        if min_pair_metric is None
+        else _optional_float(min_pair_metric.get("interhuman_capsule_radius_m")),
         "interhuman_overlap_area_m2": None,
         "min_interhuman_distance_m": None
         if min_pair_metric is None
-        else float(min_pair_metric.get("min_interhuman_distance_m")),
+        else _optional_float(min_pair_metric.get("min_interhuman_distance_m")),
+        "min_interhuman_root_xy_distance_m": None
+        if min_pair_metric is None
+        else _optional_float(min_pair_metric.get("min_interhuman_root_xy_distance_m")),
+        "min_interhuman_capsule_distance_m": None
+        if min_pair_metric is None
+        else _optional_float(min_pair_metric.get("min_interhuman_capsule_distance_m")),
+        "capsule_clearance_m": None
+        if min_pair_metric is None
+        else _optional_float(min_pair_metric.get("capsule_clearance_m")),
+        "min_interhuman_skeleton_distance_m": None
+        if min_pair_metric is None
+        else _optional_float(min_pair_metric.get("min_interhuman_skeleton_distance_m")),
+        "skeleton_clearance_m": None
+        if min_pair_metric is None
+        else _optional_float(min_pair_metric.get("skeleton_clearance_m")),
+        "skeleton_required_threshold_m": None
+        if min_pair_metric is None
+        else _optional_float(min_pair_metric.get("skeleton_required_threshold_m")),
+        "skeleton_left_segment": None
+        if min_pair_metric is None
+        else min_pair_metric.get("skeleton_left_segment"),
+        "skeleton_right_segment": None
+        if min_pair_metric is None
+        else min_pair_metric.get("skeleton_right_segment"),
         "min_interhuman_distance_frame_index": None
         if min_pair_metric is None
-        else int(min_pair_metric.get("min_interhuman_distance_frame_index")),
+        else _optional_int(min_pair_metric.get("min_interhuman_distance_frame_index")),
+        "min_interhuman_distance_left_frame_index": None
+        if min_pair_metric is None
+        else _optional_int(min_pair_metric.get("min_interhuman_distance_left_frame_index")),
+        "min_interhuman_distance_right_frame_index": None
+        if min_pair_metric is None
+        else _optional_int(min_pair_metric.get("min_interhuman_distance_right_frame_index")),
+        "min_interhuman_distance_frame_offset": None
+        if min_pair_metric is None
+        else _optional_int(min_pair_metric.get("min_interhuman_distance_frame_offset")),
+        "interhuman_window_frames": None
+        if min_pair_metric is None
+        else _optional_int(min_pair_metric.get("interhuman_window_frames")),
         "pairwise_validation_pairs": [
             {
                 "left_spawn_index": int(metric["humans"][0]["spawn_index"]),
                 "left_motion_id": metric["humans"][0]["motion_id"],
                 "right_spawn_index": int(metric["humans"][1]["spawn_index"]),
                 "right_motion_id": metric["humans"][1]["motion_id"],
+                "interhuman_shape": metric.get("interhuman_shape"),
+                "interhuman_capsule_radius_m": metric.get("interhuman_capsule_radius_m"),
                 "min_interhuman_distance_m": metric.get("min_interhuman_distance_m"),
+                "min_interhuman_root_xy_distance_m": metric.get(
+                    "min_interhuman_root_xy_distance_m"
+                ),
+                "min_interhuman_capsule_distance_m": metric.get(
+                    "min_interhuman_capsule_distance_m"
+                ),
+                "capsule_clearance_m": metric.get("capsule_clearance_m"),
+                "min_interhuman_skeleton_distance_m": metric.get(
+                    "min_interhuman_skeleton_distance_m"
+                ),
+                "skeleton_clearance_m": metric.get("skeleton_clearance_m"),
+                "skeleton_required_threshold_m": metric.get("skeleton_required_threshold_m"),
+                "skeleton_left_segment": metric.get("skeleton_left_segment"),
+                "skeleton_right_segment": metric.get("skeleton_right_segment"),
                 "min_interhuman_distance_frame_index": metric.get(
                     "min_interhuman_distance_frame_index"
                 ),
+                "min_interhuman_distance_left_frame_index": metric.get(
+                    "min_interhuman_distance_left_frame_index"
+                ),
+                "min_interhuman_distance_right_frame_index": metric.get(
+                    "min_interhuman_distance_right_frame_index"
+                ),
+                "min_interhuman_distance_frame_offset": metric.get(
+                    "min_interhuman_distance_frame_offset"
+                ),
+                "interhuman_window_frames": metric.get("interhuman_window_frames"),
             }
             for metric in pair_metrics
         ],
@@ -1983,29 +3185,259 @@ def _normalized_frame_sample(frames, normalized_index, sample_count):
     return frame_index, frames[frame_index]
 
 
-def _synchronized_interhuman_metrics(left_frames, right_frames):
+def _frame_base_z_m(frame, base_z_m):
+    return float(base_z_m) + float(frame.get("world_z_m", 0.0))
+
+
+def _frame_capsule_segment_3d(frame, base_z_m, capsule_height_m):
+    pelvis = (
+        float(frame["world_x_m"]),
+        float(frame["world_y_m"]),
+        _frame_base_z_m(frame, base_z_m),
+    )
+    head = (
+        pelvis[0],
+        pelvis[1],
+        pelvis[2] + float(capsule_height_m),
+    )
+    return pelvis, head
+
+
+def _dot3(left, right):
+    return (
+        float(left[0]) * float(right[0])
+        + float(left[1]) * float(right[1])
+        + float(left[2]) * float(right[2])
+    )
+
+
+def _sub3(left, right):
+    return (
+        float(left[0]) - float(right[0]),
+        float(left[1]) - float(right[1]),
+        float(left[2]) - float(right[2]),
+    )
+
+
+def _segment_distance_3d(p0, p1, q0, q1, eps=1e-9):
+    u = _sub3(p1, p0)
+    v = _sub3(q1, q0)
+    w = _sub3(p0, q0)
+    a = _dot3(u, u)
+    b = _dot3(u, v)
+    c = _dot3(v, v)
+    d = _dot3(u, w)
+    e = _dot3(v, w)
+    D = a * c - b * b
+    sN = 0.0
+    sD = D
+    tN = 0.0
+    tD = D
+
+    if D < eps:
+        sN = 0.0
+        sD = 1.0
+        tN = e
+        tD = c
+    else:
+        sN = b * e - c * d
+        tN = a * e - b * d
+        if sN < 0.0:
+            sN = 0.0
+            tN = e
+            tD = c
+        elif sN > sD:
+            sN = sD
+            tN = e + b
+            tD = c
+
+    if tN < 0.0:
+        tN = 0.0
+        if -d < 0.0:
+            sN = 0.0
+        elif -d > a:
+            sN = sD
+        else:
+            sN = -d
+            sD = a
+    elif tN > tD:
+        tN = tD
+        if (-d + b) < 0.0:
+            sN = 0.0
+        elif (-d + b) > a:
+            sN = sD
+        else:
+            sN = (-d + b)
+            sD = a
+
+    sc = 0.0 if abs(sN) < eps else sN / sD
+    tc = 0.0 if abs(tN) < eps else tN / tD
+    dP = (
+        w[0] + sc * u[0] - tc * v[0],
+        w[1] + sc * u[1] - tc * v[1],
+        w[2] + sc * u[2] - tc * v[2],
+    )
+    return float(math.sqrt(_dot3(dP, dP)))
+
+
+def _interhuman_frame_metrics(
+    left_frame,
+    right_frame,
+    left_base_z_m,
+    right_base_z_m,
+    interhuman_shape,
+    interhuman_capsule_radius_m,
+    interhuman_margin_m,
+    capsule_height_m=CAPSULE_HEIGHT_M,
+    left_skeleton_frame=None,
+    right_skeleton_frame=None,
+):
+    root_dx = float(left_frame["world_x_m"]) - float(right_frame["world_x_m"])
+    root_dy = float(left_frame["world_y_m"]) - float(right_frame["world_y_m"])
+    root_xy_distance_m = float(math.hypot(root_dx, root_dy))
+    left_seg = _frame_capsule_segment_3d(left_frame, left_base_z_m, capsule_height_m)
+    right_seg = _frame_capsule_segment_3d(right_frame, right_base_z_m, capsule_height_m)
+    capsule_distance_m = _segment_distance_3d(
+        left_seg[0],
+        left_seg[1],
+        right_seg[0],
+        right_seg[1],
+    )
+    capsule_required_threshold_m = (2.0 * float(interhuman_capsule_radius_m)) + float(interhuman_margin_m)
+    required_threshold_m = capsule_required_threshold_m
+    selected_distance_m = capsule_distance_m if str(interhuman_shape) == "capsule_3d" else root_xy_distance_m
+    skeleton_distance_m = None
+    skeleton_clearance_m = None
+    skeleton_required_threshold_m = None
+    skeleton_left_segment = None
+    skeleton_right_segment = None
+    if str(interhuman_shape) == "smplx_skeleton":
+        left_joints = (left_skeleton_frame or {}).get("joints_m") or {}
+        right_joints = (right_skeleton_frame or {}).get("joints_m") or {}
+        best = None
+        for left_name, left_a, left_b, left_radius in SMPLX_COLLISION_SEGMENTS:
+            if left_a not in left_joints or left_b not in left_joints:
+                continue
+            for right_name, right_a, right_b, right_radius in SMPLX_COLLISION_SEGMENTS:
+                if right_a not in right_joints or right_b not in right_joints:
+                    continue
+                segment_distance = _segment_distance_3d(
+                    left_joints[left_a],
+                    left_joints[left_b],
+                    right_joints[right_a],
+                    right_joints[right_b],
+                )
+                threshold = float(left_radius) + float(right_radius) + float(interhuman_margin_m)
+                clearance = float(segment_distance - threshold)
+                row = (
+                    clearance,
+                    float(segment_distance),
+                    float(threshold),
+                    left_name,
+                    right_name,
+                )
+                if best is None or row[0] < best[0]:
+                    best = row
+        if best is not None:
+            skeleton_clearance_m = float(best[0])
+            skeleton_distance_m = float(best[1])
+            skeleton_required_threshold_m = float(best[2])
+            skeleton_left_segment = str(best[3])
+            skeleton_right_segment = str(best[4])
+            selected_distance_m = skeleton_distance_m
+            required_threshold_m = skeleton_required_threshold_m
+    return {
+        "distance_m": float(selected_distance_m),
+        "root_xy_distance_m": float(root_xy_distance_m),
+        "capsule_distance_m": float(capsule_distance_m),
+        "capsule_clearance_m": float(capsule_distance_m - capsule_required_threshold_m),
+        "required_threshold_m": float(required_threshold_m),
+        "skeleton_distance_m": skeleton_distance_m,
+        "skeleton_clearance_m": skeleton_clearance_m,
+        "skeleton_required_threshold_m": skeleton_required_threshold_m,
+        "skeleton_left_segment": skeleton_left_segment,
+        "skeleton_right_segment": skeleton_right_segment,
+    }
+
+
+def _synchronized_interhuman_metrics(
+    left_frames,
+    right_frames,
+    left_skeleton_frames=None,
+    right_skeleton_frames=None,
+    left_base_z_m=0.0,
+    right_base_z_m=0.0,
+    temporal_window_frames=3,
+    interhuman_shape="root_xy",
+    interhuman_capsule_radius_m=CAPSULE_RADIUS_M,
+    interhuman_margin_m=0.05,
+):
     if not left_frames or not right_frames:
         return None
+    left_skeleton_frames = list(left_skeleton_frames or [])
+    right_skeleton_frames = list(right_skeleton_frames or [])
+    if str(interhuman_shape) == "smplx_skeleton" and (not left_skeleton_frames or not right_skeleton_frames):
+        return None
     sample_count = max(len(left_frames), len(right_frames))
+    temporal_window_frames = max(0, int(temporal_window_frames))
     best = None
     for normalized_index in range(sample_count):
         left_frame_index, left_frame = _normalized_frame_sample(
             left_frames, normalized_index, sample_count
         )
-        right_frame_index, right_frame = _normalized_frame_sample(
+        _, left_skeleton_frame = _normalized_frame_sample(
+            left_skeleton_frames, normalized_index, sample_count
+        ) if left_skeleton_frames else (None, None)
+        right_center_frame_index, _ = _normalized_frame_sample(
             right_frames, normalized_index, sample_count
         )
-        dx = float(left_frame["world_x_m"]) - float(right_frame["world_x_m"])
-        dy = float(left_frame["world_y_m"]) - float(right_frame["world_y_m"])
-        dist = float(math.hypot(dx, dy))
-        row = {
-            "distance_m": dist,
-            "normalized_frame_index": int(normalized_index),
-            "left_frame_index": int(left_frame_index),
-            "right_frame_index": int(right_frame_index),
-        }
-        if best is None or row["distance_m"] < best["distance_m"]:
-            best = row
+        right_start = max(0, right_center_frame_index - temporal_window_frames)
+        right_end = min(
+            len(right_frames) - 1,
+            right_center_frame_index + temporal_window_frames,
+        )
+        for right_frame_index in range(right_start, right_end + 1):
+            right_frame = right_frames[right_frame_index]
+            right_skeleton_frame = None
+            if right_skeleton_frames:
+                skeleton_index = min(
+                    len(right_skeleton_frames) - 1,
+                    int(round(right_frame_index * (len(right_skeleton_frames) - 1) / max(1, len(right_frames) - 1))),
+                )
+                right_skeleton_frame = right_skeleton_frames[skeleton_index]
+            distance_metrics = _interhuman_frame_metrics(
+                left_frame,
+                right_frame,
+                left_base_z_m=left_base_z_m,
+                right_base_z_m=right_base_z_m,
+                interhuman_shape=interhuman_shape,
+                interhuman_capsule_radius_m=interhuman_capsule_radius_m,
+                interhuman_margin_m=interhuman_margin_m,
+                left_skeleton_frame=left_skeleton_frame,
+                right_skeleton_frame=right_skeleton_frame,
+            )
+            row = {
+                "distance_m": float(distance_metrics["distance_m"]),
+                "root_xy_distance_m": float(distance_metrics["root_xy_distance_m"]),
+                "capsule_distance_m": float(distance_metrics["capsule_distance_m"]),
+                "capsule_clearance_m": float(distance_metrics["capsule_clearance_m"]),
+                "required_threshold_m": float(distance_metrics["required_threshold_m"]),
+                "skeleton_distance_m": distance_metrics.get("skeleton_distance_m"),
+                "skeleton_clearance_m": distance_metrics.get("skeleton_clearance_m"),
+                "skeleton_required_threshold_m": distance_metrics.get("skeleton_required_threshold_m"),
+                "skeleton_left_segment": distance_metrics.get("skeleton_left_segment"),
+                "skeleton_right_segment": distance_metrics.get("skeleton_right_segment"),
+                "normalized_frame_index": int(normalized_index),
+                "left_frame_index": int(left_frame_index),
+                "right_frame_index": int(right_frame_index),
+                "right_center_frame_index": int(right_center_frame_index),
+                "frame_offset": int(right_frame_index - right_center_frame_index),
+                "temporal_window_frames": int(temporal_window_frames),
+                "interhuman_shape": str(interhuman_shape),
+                "interhuman_capsule_radius_m": float(interhuman_capsule_radius_m),
+            }
+            if best is None or row["distance_m"] < best["distance_m"]:
+                best = row
     return best
 
 
@@ -2013,11 +3445,17 @@ def _build_multi_human_groups(
     valid_by_room,
     geometry_cache,
     interhuman_mode="synchronized",
+    interhuman_shape="root_xy",
     overlap_eps=1e-6,
     interhuman_margin_m=0.05,
+    interhuman_capsule_radius_m=CAPSULE_RADIUS_M,
+    interhuman_window_frames=3,
     near_miss_limit=50,
     max_human_count=4,
     allow_duplicate_motion_in_group=False,
+    max_interhuman_pair_attempts_per_room=0,
+    target_interhuman_two_human_groups_per_room=0,
+    max_multihuman_clique_combos_per_room_size=0,
 ):
     valid_two_human_groups_by_room = {}
     valid_groups_by_room = {}
@@ -2031,11 +3469,48 @@ def _build_multi_human_groups(
         room_failed = []
         min_distances = []
         attempted_pair_count = 0
-        required_threshold_m = (2.0 * CAPSULE_RADIUS_M) + float(interhuman_margin_m)
+        required_threshold_m = (2.0 * float(interhuman_capsule_radius_m)) + float(
+            interhuman_margin_m
+        )
+        total_pair_combinations = (len(valid_rows) * max(0, len(valid_rows) - 1)) // 2
+        print(
+            "BEDLAM360 planner progress: interhuman grouping start "
+            f"room={room_name} "
+            f"valid_single_pairs={len(valid_rows)} "
+            f"two_human_pair_combinations={total_pair_combinations} "
+            f"max_human_count={max_human_count} "
+            f"max_pair_attempts={int(max_interhuman_pair_attempts_per_room or 0)} "
+            f"target_two_human_groups={int(target_interhuman_two_human_groups_per_room or 0)} "
+            f"max_clique_combos_per_room_size={int(max_multihuman_clique_combos_per_room_size or 0)}",
+            flush=True,
+        )
         for left_row, right_row in combinations(valid_rows, 2):
             if left_row["spawn_index"] == right_row["spawn_index"]:
                 continue
             attempted_pair_count += 1
+            if (
+                int(max_interhuman_pair_attempts_per_room or 0) > 0
+                and attempted_pair_count > int(max_interhuman_pair_attempts_per_room)
+            ):
+                print(
+                    "BEDLAM360 planner progress: interhuman pairs budget reached "
+                    f"room={room_name} "
+                    f"attempted={attempted_pair_count - 1}/{total_pair_combinations} "
+                    f"valid_two_human_groups={len(pair_groups)} "
+                    f"failed_near_misses_seen={len(room_failed)} "
+                    f"max_interhuman_pair_attempts_per_room={int(max_interhuman_pair_attempts_per_room)}",
+                    flush=True,
+                )
+                break
+            if attempted_pair_count == total_pair_combinations or attempted_pair_count % 250 == 0:
+                print(
+                    "BEDLAM360 planner progress: interhuman pairs "
+                    f"room={room_name} "
+                    f"attempted={attempted_pair_count}/{total_pair_combinations} "
+                    f"valid_two_human_groups={len(pair_groups)} "
+                    f"failed_near_misses_seen={len(room_failed)}",
+                    flush=True,
+                )
             left_key = left_row["pair_key"]
             right_key = right_row["pair_key"]
             left_geom = geometry_cache.get(left_key)
@@ -2053,6 +3528,8 @@ def _build_multi_human_groups(
                             left_row,
                             right_row,
                             interhuman_mode=interhuman_mode,
+                            interhuman_shape=interhuman_shape,
+                            interhuman_capsule_radius_m=interhuman_capsule_radius_m,
                             required_threshold_m=required_threshold_m,
                             overlap_area=overlap_area,
                         )
@@ -2063,26 +3540,75 @@ def _build_multi_human_groups(
                     left_row,
                     right_row,
                     interhuman_mode=interhuman_mode,
+                    interhuman_shape=interhuman_shape,
+                    interhuman_capsule_radius_m=interhuman_capsule_radius_m,
                     overlap_area=overlap_area,
                 )
             else:
+                left_spawn_pose = left_row.get("spawn_pose") or {}
+                right_spawn_pose = right_row.get("spawn_pose") or {}
+                left_base_z_m = float((left_spawn_pose.get("position_xyz_m") or [0.0, 0.0, 0.0])[2])
+                right_base_z_m = float((right_spawn_pose.get("position_xyz_m") or [0.0, 0.0, 0.0])[2])
                 metrics = _synchronized_interhuman_metrics(
                     left_geom.get("transformed_frames", []),
                     right_geom.get("transformed_frames", []),
+                    left_skeleton_frames=left_geom.get("transformed_skeleton_frames", []),
+                    right_skeleton_frames=right_geom.get("transformed_skeleton_frames", []),
+                    left_base_z_m=left_base_z_m,
+                    right_base_z_m=right_base_z_m,
+                    temporal_window_frames=interhuman_window_frames,
+                    interhuman_shape=interhuman_shape,
+                    interhuman_capsule_radius_m=interhuman_capsule_radius_m,
+                    interhuman_margin_m=interhuman_margin_m,
                 )
                 if metrics is None:
                     continue
                 min_distances.append(metrics["distance_m"])
-                if metrics["distance_m"] < required_threshold_m:
+                pair_required_threshold_m = float(metrics.get("required_threshold_m", required_threshold_m))
+                if metrics["distance_m"] < pair_required_threshold_m:
+                    if len(room_failed) < 8:
+                        print(
+                            "BEDLAM360 interhuman temporal reject: "
+                            f"room={room_name} "
+                            f"shape={str(interhuman_shape)} "
+                            f"left_spawn={int(left_row['spawn_index'])} "
+                            f"right_spawn={int(right_row['spawn_index'])} "
+                            f"selected_dist_m={metrics['distance_m']:.4f} "
+                            f"root_xy_dist_m={metrics['root_xy_distance_m']:.4f} "
+                            f"capsule_dist_m={metrics['capsule_distance_m']:.4f} "
+                            f"capsule_clearance_m={metrics['capsule_clearance_m']:.4f} "
+                            f"skeleton_dist_m={metrics.get('skeleton_distance_m')} "
+                            f"skeleton_clearance_m={metrics.get('skeleton_clearance_m')} "
+                            f"skeleton_segments={metrics.get('skeleton_left_segment')}/{metrics.get('skeleton_right_segment')} "
+                            f"threshold_m={pair_required_threshold_m:.4f} "
+                            f"left_frame={int(metrics['left_frame_index'])} "
+                            f"right_frame={int(metrics['right_frame_index'])} "
+                            f"offset={int(metrics['frame_offset'])} "
+                            f"window={int(metrics['temporal_window_frames'])}"
+                        )
                     room_failed.append(
                         _failed_two_human_row(
                             room_name,
                             left_row,
                             right_row,
                             interhuman_mode=interhuman_mode,
-                            required_threshold_m=required_threshold_m,
+                            interhuman_shape=interhuman_shape,
+                            interhuman_capsule_radius_m=interhuman_capsule_radius_m,
+                            required_threshold_m=pair_required_threshold_m,
                             min_distance_m=metrics["distance_m"],
+                            min_root_xy_distance_m=metrics["root_xy_distance_m"],
+                            min_capsule_distance_m=metrics["capsule_distance_m"],
+                            capsule_clearance_m=metrics["capsule_clearance_m"],
+                            skeleton_distance_m=metrics.get("skeleton_distance_m"),
+                            skeleton_clearance_m=metrics.get("skeleton_clearance_m"),
+                            skeleton_required_threshold_m=metrics.get("skeleton_required_threshold_m"),
+                            skeleton_left_segment=metrics.get("skeleton_left_segment"),
+                            skeleton_right_segment=metrics.get("skeleton_right_segment"),
                             min_distance_frame_index=metrics["normalized_frame_index"],
+                            min_distance_left_frame_index=metrics["left_frame_index"],
+                            min_distance_right_frame_index=metrics["right_frame_index"],
+                            min_distance_frame_offset=metrics["frame_offset"],
+                            interhuman_window_frames=metrics["temporal_window_frames"],
                         )
                     )
                     continue
@@ -2091,12 +3617,40 @@ def _build_multi_human_groups(
                     left_row,
                     right_row,
                     interhuman_mode=interhuman_mode,
+                    interhuman_shape=interhuman_shape,
+                    interhuman_capsule_radius_m=interhuman_capsule_radius_m,
                     min_distance_m=metrics["distance_m"],
+                    min_root_xy_distance_m=metrics["root_xy_distance_m"],
+                    min_capsule_distance_m=metrics["capsule_distance_m"],
+                    capsule_clearance_m=metrics["capsule_clearance_m"],
+                    skeleton_distance_m=metrics.get("skeleton_distance_m"),
+                    skeleton_clearance_m=metrics.get("skeleton_clearance_m"),
+                    skeleton_required_threshold_m=metrics.get("skeleton_required_threshold_m"),
+                    skeleton_left_segment=metrics.get("skeleton_left_segment"),
+                    skeleton_right_segment=metrics.get("skeleton_right_segment"),
                     min_distance_frame_index=metrics["normalized_frame_index"],
+                    min_distance_left_frame_index=metrics["left_frame_index"],
+                    min_distance_right_frame_index=metrics["right_frame_index"],
+                    min_distance_frame_offset=metrics["frame_offset"],
+                    interhuman_window_frames=metrics["temporal_window_frames"],
                 )
             pair_groups.append(pair_group)
             room_groups.append(pair_group)
             pair_lookup[frozenset((left_key, right_key))] = pair_group
+            if (
+                int(target_interhuman_two_human_groups_per_room or 0) > 0
+                and len(pair_groups) >= int(target_interhuman_two_human_groups_per_room)
+            ):
+                print(
+                    "BEDLAM360 planner progress: interhuman pairs target reached "
+                    f"room={room_name} "
+                    f"attempted={attempted_pair_count}/{total_pair_combinations} "
+                    f"valid_two_human_groups={len(pair_groups)} "
+                    f"failed_near_misses_seen={len(room_failed)} "
+                    f"target_interhuman_two_human_groups_per_room={int(target_interhuman_two_human_groups_per_room)}",
+                    flush=True,
+                )
+                break
 
         valid_two_human_groups_by_room[room_name] = list(pair_groups)
 
@@ -2110,7 +3664,44 @@ def _build_multi_human_groups(
         row_by_key = {row["pair_key"]: row for row in valid_rows}
         node_keys = sorted(row_by_key.keys())
         for group_size in range(3, max_human_count + 1):
+            attempted_combos = 0
+            accepted_combos = 0
+            total_combos = math.comb(len(node_keys), group_size) if len(node_keys) >= group_size else 0
+            print(
+                "BEDLAM360 planner progress: multi-human clique search start "
+                f"room={room_name} "
+                f"group_size={group_size} "
+                f"candidate_nodes={len(node_keys)} "
+                f"combo_count={total_combos}",
+                flush=True,
+            )
             for combo_keys in combinations(node_keys, group_size):
+                attempted_combos += 1
+                if (
+                    int(max_multihuman_clique_combos_per_room_size or 0) > 0
+                    and attempted_combos > int(max_multihuman_clique_combos_per_room_size)
+                ):
+                    print(
+                        "BEDLAM360 planner progress: multi-human clique budget reached "
+                        f"room={room_name} "
+                        f"group_size={group_size} "
+                        f"attempted={attempted_combos - 1}/{total_combos} "
+                        f"accepted={accepted_combos} "
+                        f"valid_multi_human_groups_total={len(room_groups)} "
+                        f"max_multihuman_clique_combos_per_room_size={int(max_multihuman_clique_combos_per_room_size)}",
+                        flush=True,
+                    )
+                    break
+                if attempted_combos == total_combos or attempted_combos % 5000 == 0:
+                    print(
+                        "BEDLAM360 planner progress: multi-human clique search "
+                        f"room={room_name} "
+                        f"group_size={group_size} "
+                        f"attempted={attempted_combos}/{total_combos} "
+                        f"accepted={accepted_combos} "
+                        f"valid_multi_human_groups_total={len(room_groups)}",
+                        flush=True,
+                    )
                 combo_rows = [row_by_key[key] for key in combo_keys]
                 spawn_indices = [int(row["spawn_index"]) for row in combo_rows]
                 if len(set(spawn_indices)) != len(spawn_indices):
@@ -2139,8 +3730,18 @@ def _build_multi_human_groups(
                         interhuman_mode,
                     )
                 )
+                accepted_combos += 1
 
         valid_groups_by_room[room_name] = room_groups
+        print(
+            "BEDLAM360 planner progress: interhuman grouping done "
+            f"room={room_name} "
+            f"attempted_two_human_pairs={attempted_pair_count} "
+            f"valid_two_human_groups={len(pair_groups)} "
+            f"valid_multi_human_groups={len(room_groups)} "
+            f"failed_near_misses={len(room_failed)}",
+            flush=True,
+        )
         room_failed.sort(
             key=lambda row: (
                 -float("-inf")
@@ -2163,7 +3764,14 @@ def _build_multi_human_groups(
                 )
                 for human_count in range(2, max_human_count + 1)
             },
-            "required_threshold_m": float(required_threshold_m),
+            "interhuman_shape": str(interhuman_shape),
+            "interhuman_capsule_radius_m": float(interhuman_capsule_radius_m),
+            "required_threshold_m": None
+            if str(interhuman_shape) == "smplx_skeleton"
+            else float(required_threshold_m),
+            "required_threshold_policy": "per_segment_radius_plus_margin"
+            if str(interhuman_shape) == "smplx_skeleton"
+            else "2*capsule_radius_plus_margin",
             "max_min_distance_m": None
             if not min_distances
             else float(max(min_distances)),
@@ -2291,7 +3899,10 @@ def _valid_two_human_groups_payload(
     metadata,
     valid_groups_by_room,
     interhuman_mode,
+    interhuman_shape,
     interhuman_margin_m,
+    interhuman_capsule_radius_m,
+    interhuman_window_frames,
 ):
     grouped_spawns = _group_spawn_poses_by_room(metadata)
     rooms_payload = []
@@ -2310,7 +3921,10 @@ def _valid_two_human_groups_payload(
         "capsule_radius_m": CAPSULE_RADIUS_M,
         "capsule_height_m": CAPSULE_HEIGHT_M,
         "interhuman_mode": interhuman_mode,
+        "interhuman_shape": str(interhuman_shape),
         "interhuman_margin_m": float(interhuman_margin_m),
+        "interhuman_capsule_radius_m": float(interhuman_capsule_radius_m),
+        "interhuman_window_frames": int(interhuman_window_frames),
         "room_count": len(metadata.get("rooms", [])),
         "spawn_pose_count": len(metadata.get("spawn_poses", [])),
         "rooms": rooms_payload,
@@ -2322,7 +3936,10 @@ def _valid_multi_human_groups_payload(
     metadata,
     valid_groups_by_room,
     interhuman_mode,
+    interhuman_shape,
     interhuman_margin_m,
+    interhuman_capsule_radius_m,
+    interhuman_window_frames,
 ):
     grouped_spawns = _group_spawn_poses_by_room(metadata)
     rooms_payload = []
@@ -2341,7 +3958,10 @@ def _valid_multi_human_groups_payload(
         "capsule_radius_m": CAPSULE_RADIUS_M,
         "capsule_height_m": CAPSULE_HEIGHT_M,
         "interhuman_mode": interhuman_mode,
+        "interhuman_shape": str(interhuman_shape),
         "interhuman_margin_m": float(interhuman_margin_m),
+        "interhuman_capsule_radius_m": float(interhuman_capsule_radius_m),
+        "interhuman_window_frames": int(interhuman_window_frames),
         "room_count": len(metadata.get("rooms", [])),
         "spawn_pose_count": len(metadata.get("spawn_poses", [])),
         "rooms": rooms_payload,
@@ -2354,7 +3974,10 @@ def _failed_two_human_near_misses_payload(
     failed_near_misses_by_room,
     room_stats,
     interhuman_mode,
+    interhuman_shape,
     interhuman_margin_m,
+    interhuman_capsule_radius_m,
+    interhuman_window_frames,
 ):
     grouped_spawns = _group_spawn_poses_by_room(metadata)
     rooms_payload = []
@@ -2374,7 +3997,10 @@ def _failed_two_human_near_misses_payload(
         "capsule_radius_m": CAPSULE_RADIUS_M,
         "capsule_height_m": CAPSULE_HEIGHT_M,
         "interhuman_mode": interhuman_mode,
+        "interhuman_shape": str(interhuman_shape),
         "interhuman_margin_m": float(interhuman_margin_m),
+        "interhuman_capsule_radius_m": float(interhuman_capsule_radius_m),
+        "interhuman_window_frames": int(interhuman_window_frames),
         "room_count": len(metadata.get("rooms", [])),
         "spawn_pose_count": len(metadata.get("spawn_poses", [])),
         "rooms": rooms_payload,
@@ -2419,6 +4045,9 @@ def _print_summary(
                 f"  A=({row['human_a']['spawn_index']},{row['human_a']['motion_id']}) "
                 f"B=({row['human_b']['spawn_index']},{row['human_b']['motion_id']}) "
                 f"min_d={row['min_interhuman_distance_m']} "
+                f"root_xy_d={row.get('min_interhuman_root_xy_distance_m')} "
+                f"capsule_d={row.get('min_interhuman_capsule_distance_m')} "
+                f"clearance={row.get('capsule_clearance_m')} "
                 f"frame={row['min_interhuman_distance_frame_index']} "
                 f"gap={row['distance_gap_m']}"
             )
@@ -2454,17 +4083,23 @@ def _human_entry_from_spawn_pose(spawn_pose_index, motion_id, metadata_spawn_pos
         "room": metadata_spawn_pose.get("room"),
         "pose_type": metadata_spawn_pose.get("pose_type"),
         "source": metadata_spawn_pose.get("source"),
+        "support_surface": metadata_spawn_pose.get("support_surface"),
     }
 
 
-def _point_to_boundary_clearance_m(room_poly, point_xy, radius_m):
-    point = Point(point_xy)
-    if room_poly is None or room_poly.is_empty:
+def _point_to_boundary_clearance_m(room_boundary, point_xy, radius_m):
+    if isinstance(room_boundary, (list, tuple)):
+        polygon_points = list(room_boundary)
+    elif room_boundary is not None:
+        try:
+            polygon_points = list(room_boundary.exterior.coords)
+        except Exception:
+            polygon_points = []
+    else:
+        polygon_points = []
+    if len(polygon_points) < 3:
         return None
-    boundary_distance = float(room_poly.boundary.distance(point))
-    if room_poly.covers(point):
-        return boundary_distance - float(radius_m)
-    return -boundary_distance - float(radius_m)
+    return _point_polygon_clearance_xy(point_xy, polygon_points, radius_m=radius_m)
 
 
 def _motion_payload_cache_from_manifest(
@@ -2545,13 +4180,20 @@ def _audit_human_scene_collision(
     capsule_height_m=CAPSULE_HEIGHT_M,
     min_required_wall_clearance_m=MIN_HUMAN_WALL_CLEARANCE_M,
     min_required_obstacle_clearance_m=MIN_HUMAN_OBSTACLE_CLEARANCE_M,
+    bounds_xy_half_extent_m=HUMAN_BOUNDS_XY_HALF_EXTENT_M,
+    bounds_z_min_m=HUMAN_BOUNDS_Z_MIN_M,
+    bounds_z_max_m=HUMAN_BOUNDS_Z_MAX_M,
 ):
     spawn_pose_index = int(human_entry["spawn_pose_index"])
     spawn_pose = spawn_lookup[spawn_pose_index]
     room_name = spawn_pose.get("room")
     room_record = _find_room(metadata, room_name)
-    room_poly = _room_polygon(room_record) if room_record is not None else None
-    if room_record is None or room_poly is None or room_poly.is_empty:
+    room_boundary_points = (
+        _xy_polygon_points(room_record, "floor_polygon_world_xy")
+        if room_record is not None
+        else []
+    )
+    if room_record is None or len(room_boundary_points) < 3:
         return {
             "human_index": None,
             "spawn_pose_index": spawn_pose_index,
@@ -2562,6 +4204,12 @@ def _audit_human_scene_collision(
         }
 
     obstacles = _find_room_obstacles(metadata, room_name)
+    support_surface = spawn_pose.get("support_surface") or {}
+    support_surface_name = (
+        support_surface.get("object_name")
+        if str(support_surface.get("type") or "") == "rug"
+        else None
+    )
     spawn_xy = (
         float(spawn_pose["position_xyz"][0]),
         float(spawn_pose["position_xyz"][1]),
@@ -2572,7 +4220,10 @@ def _audit_human_scene_collision(
         spawn_xy,
         spawn_yaw,
     )
-    eroded_room_poly = room_poly.buffer(-float(radius_m))
+    support_surface_stay_on_report = _support_surface_stay_on_report(
+        spawn_pose,
+        transformed_frames,
+    )
     sample_stride = max(1, int(sample_stride))
     collision_frame_indices = []
     out_of_room_frame_indices = []
@@ -2587,10 +4238,22 @@ def _audit_human_scene_collision(
     for frame in transformed_frames[::sample_stride]:
         frame_index = int(frame["frame_index"])
         point_xy = (float(frame["world_x_m"]), float(frame["world_y_m"]))
-        point = Point(point_xy)
-        footprint = point.buffer(float(radius_m))
         frame_z = float(spawn_pose["position_xyz"][2]) + float(frame.get("world_z_m", 0.0))
-        wall_clearance_m = _point_to_boundary_clearance_m(room_poly, point_xy, radius_m)
+        wall_clearance_m = _point_to_boundary_clearance_m(room_boundary_points, point_xy, radius_m)
+        bounds_wall_clearance_m = None
+        bounds_outside_corners = []
+        if float(bounds_xy_half_extent_m) > 0.0:
+            bounds_wall_clearance_m, bounds_outside_corners, _bounds_corners = _bounds_square_clearance_to_room_m(
+                room_boundary_points,
+                point_xy,
+                bounds_xy_half_extent_m,
+            )
+            if bounds_wall_clearance_m is not None:
+                wall_clearance_m = (
+                    bounds_wall_clearance_m
+                    if wall_clearance_m is None
+                    else min(wall_clearance_m, bounds_wall_clearance_m)
+                )
         if wall_clearance_m is not None:
             min_clearance_to_wall_m = (
                 wall_clearance_m
@@ -2598,16 +4261,40 @@ def _audit_human_scene_collision(
                 else min(min_clearance_to_wall_m, wall_clearance_m)
             )
         wall_frame_clearances.append((frame_index, wall_clearance_m))
-        inside_room = (not eroded_room_poly.is_empty) and bool(eroded_room_poly.covers(footprint))
-        if not inside_room:
+        inside_room = wall_clearance_m is not None and wall_clearance_m >= 0.0
+        if (not inside_room) or bounds_outside_corners:
             out_of_room_frame_indices.append(frame_index)
 
         frame_collision_labels = []
         frame_collision_types = []
         frame_min_obstacle_clearance_m = None
+        if float(bounds_xy_half_extent_m) > 0.0:
+            bounds_obstacle_clearance_m, bounds_collision_labels, bounds_collision_types = _bounds_square_clearance_to_obstacles_m(
+                obstacles,
+                point_xy,
+                bounds_xy_half_extent_m,
+                z_min_m=frame_z + float(bounds_z_min_m),
+                z_max_m=frame_z + float(bounds_z_max_m),
+                support_surface_name=support_surface_name,
+            )
+            if bounds_obstacle_clearance_m is not None:
+                frame_min_obstacle_clearance_m = bounds_obstacle_clearance_m
+                min_clearance_to_obstacle_m = (
+                    bounds_obstacle_clearance_m
+                    if min_clearance_to_obstacle_m is None
+                    else min(min_clearance_to_obstacle_m, bounds_obstacle_clearance_m)
+                )
+                obstacle_frame_clearances.append((frame_index, bounds_obstacle_clearance_m))
+            if bounds_collision_labels:
+                frame_collision_labels.extend(bounds_collision_labels)
+                frame_collision_types.extend(bounds_collision_types)
+                collision_object_labels.update(bounds_collision_labels)
+                collision_object_types.update(bounds_collision_types)
         for obstacle in obstacles:
-            poly = _obstacle_polygon(obstacle)
-            if poly is None or poly.is_empty:
+            if support_surface_name and obstacle.get("object_name") == support_surface_name:
+                continue
+            polygon_points = _xy_polygon_points(obstacle, "footprint_world_xy")
+            if len(polygon_points) < 3:
                 continue
             z_min = obstacle.get("z_min")
             z_max = obstacle.get("z_max")
@@ -2616,7 +4303,11 @@ def _audit_human_scene_collision(
                 z_max = float(z_max)
                 if z_max < frame_z or z_min > (frame_z + float(capsule_height_m)):
                     continue
-            clearance_m = float(poly.distance(point) - float(radius_m))
+            boundary_distance = _point_polygon_boundary_distance_xy(point_xy, polygon_points)
+            if boundary_distance is None:
+                continue
+            distance_m = 0.0 if _point_in_polygon_xy(point_xy, polygon_points) else float(boundary_distance)
+            clearance_m = float(distance_m - float(radius_m))
             frame_min_obstacle_clearance_m = (
                 clearance_m
                 if frame_min_obstacle_clearance_m is None
@@ -2628,7 +4319,7 @@ def _audit_human_scene_collision(
                 else min(min_clearance_to_obstacle_m, clearance_m)
             )
             obstacle_frame_clearances.append((frame_index, clearance_m))
-            if footprint.intersects(poly):
+            if clearance_m <= 0.0:
                 label = str(obstacle.get("object_name"))
                 category = str(obstacle.get("category_hint"))
                 frame_collision_labels.append(label)
@@ -2643,6 +4334,8 @@ def _audit_human_scene_collision(
                 "inside_room": bool(inside_room),
                 "wall_clearance_m": wall_clearance_m,
                 "obstacle_clearance_m": frame_min_obstacle_clearance_m,
+                "bounds_xy_half_extent_m": float(bounds_xy_half_extent_m),
+                "bounds_outside_corners": bounds_outside_corners,
                 "collision_object_labels": frame_collision_labels,
                 "collision_object_types": frame_collision_types,
             }
@@ -2659,6 +4352,10 @@ def _audit_human_scene_collision(
     human_scene_collision_detected = bool(
         collision_frame_indices
         or out_of_room_frame_indices
+        or (
+            support_surface_stay_on_report is not None
+            and not bool(support_surface_stay_on_report.get("valid", False))
+        )
         or clearance_summary["rejected_by_wall_clearance"]
         or clearance_summary["rejected_by_obstacle_clearance"]
     )
@@ -2678,6 +4375,10 @@ def _audit_human_scene_collision(
         "min_clearance_to_wall_m": min_clearance_to_wall_m,
         "sample_stride": sample_stride,
         "sampled_frame_count": len(per_frame_rows),
+        "human_bounds_xy_half_extent_m": float(bounds_xy_half_extent_m),
+        "human_bounds_z_min_m": float(bounds_z_min_m),
+        "human_bounds_z_max_m": float(bounds_z_max_m),
+        "support_surface_stay_on_report": support_surface_stay_on_report,
         "per_frame_rows": per_frame_rows,
         **clearance_summary,
     }
@@ -2692,22 +4393,34 @@ def _audit_single_pair_row(
     capsule_height_m=CAPSULE_HEIGHT_M,
     min_required_wall_clearance_m=MIN_HUMAN_WALL_CLEARANCE_M,
     min_required_obstacle_clearance_m=MIN_HUMAN_OBSTACLE_CLEARANCE_M,
+    bounds_xy_half_extent_m=HUMAN_BOUNDS_XY_HALF_EXTENT_M,
+    bounds_z_min_m=HUMAN_BOUNDS_Z_MIN_M,
+    bounds_z_max_m=HUMAN_BOUNDS_Z_MAX_M,
 ):
     spawn_pose = (row.get("spawn_pose") or {})
     room_name = row.get("room")
     room_record = _find_room(metadata, room_name)
-    room_poly = _room_polygon(room_record) if room_record is not None else None
-    if room_record is None or room_poly is None or room_poly.is_empty:
+    room_boundary_points = (
+        _xy_polygon_points(room_record, "floor_polygon_world_xy")
+        if room_record is not None
+        else []
+    )
+    if room_record is None or len(room_boundary_points) < 3:
         return {
             "audit_success": False,
             "invalid_reason": "missing_room_polygon",
             "human_scene_collision_detected": True,
         }
     obstacles = _find_room_obstacles(metadata, room_name)
-    eroded_room_poly = room_poly.buffer(-float(radius_m))
     transformed_frames = list((geometry_entry or {}).get("transformed_frames", []))
     sample_stride = max(1, int(sample_stride))
     base_z = float((spawn_pose.get("position_xyz") or [0.0, 0.0, 0.0])[2])
+    support_surface = spawn_pose.get("support_surface") or {}
+    support_surface_name = (
+        support_surface.get("object_name")
+        if str(support_surface.get("type") or "") == "rug"
+        else None
+    )
     collision_frame_indices = []
     out_of_room_frame_indices = []
     collision_object_labels = set()
@@ -2720,9 +4433,20 @@ def _audit_single_pair_row(
     for frame in transformed_frames[::sample_stride]:
         frame_index = int(frame["frame_index"])
         point_xy = (float(frame["world_x_m"]), float(frame["world_y_m"]))
-        point = Point(point_xy)
-        footprint = point.buffer(float(radius_m))
-        wall_clearance_m = _point_to_boundary_clearance_m(room_poly, point_xy, radius_m)
+        wall_clearance_m = _point_to_boundary_clearance_m(room_boundary_points, point_xy, radius_m)
+        bounds_outside_corners = []
+        if float(bounds_xy_half_extent_m) > 0.0:
+            bounds_wall_clearance_m, bounds_outside_corners, _bounds_corners = _bounds_square_clearance_to_room_m(
+                room_boundary_points,
+                point_xy,
+                bounds_xy_half_extent_m,
+            )
+            if bounds_wall_clearance_m is not None:
+                wall_clearance_m = (
+                    bounds_wall_clearance_m
+                    if wall_clearance_m is None
+                    else min(wall_clearance_m, bounds_wall_clearance_m)
+                )
         if wall_clearance_m is not None:
             min_clearance_to_wall_m = (
                 wall_clearance_m
@@ -2730,13 +4454,35 @@ def _audit_single_pair_row(
                 else min(min_clearance_to_wall_m, wall_clearance_m)
             )
         wall_frame_clearances.append((frame_index, wall_clearance_m))
-        if eroded_room_poly.is_empty or (not eroded_room_poly.covers(footprint)):
+        if wall_clearance_m is None or wall_clearance_m < 0.0 or bounds_outside_corners:
             out_of_room_frame_indices.append(frame_index)
         frame_z = base_z + float(frame.get("world_z_m", 0.0))
         frame_had_collision = False
+        if float(bounds_xy_half_extent_m) > 0.0:
+            bounds_obstacle_clearance_m, bounds_collision_labels, bounds_collision_types = _bounds_square_clearance_to_obstacles_m(
+                obstacles,
+                point_xy,
+                bounds_xy_half_extent_m,
+                z_min_m=frame_z + float(bounds_z_min_m),
+                z_max_m=frame_z + float(bounds_z_max_m),
+                support_surface_name=support_surface_name,
+            )
+            if bounds_obstacle_clearance_m is not None:
+                min_clearance_to_obstacle_m = (
+                    bounds_obstacle_clearance_m
+                    if min_clearance_to_obstacle_m is None
+                    else min(min_clearance_to_obstacle_m, bounds_obstacle_clearance_m)
+                )
+                obstacle_frame_clearances.append((frame_index, bounds_obstacle_clearance_m))
+            if bounds_collision_labels:
+                frame_had_collision = True
+                collision_object_labels.update(bounds_collision_labels)
+                collision_object_types.update(bounds_collision_types)
         for obstacle in obstacles:
-            poly = _obstacle_polygon(obstacle)
-            if poly is None or poly.is_empty:
+            if support_surface_name and obstacle.get("object_name") == support_surface_name:
+                continue
+            polygon_points = _xy_polygon_points(obstacle, "footprint_world_xy")
+            if len(polygon_points) < 3:
                 continue
             z_min = obstacle.get("z_min")
             z_max = obstacle.get("z_max")
@@ -2745,14 +4491,18 @@ def _audit_single_pair_row(
                 z_max = float(z_max)
                 if z_max < frame_z or z_min > (frame_z + float(capsule_height_m)):
                     continue
-            clearance_m = float(poly.distance(point) - float(radius_m))
+            boundary_distance = _point_polygon_boundary_distance_xy(point_xy, polygon_points)
+            if boundary_distance is None:
+                continue
+            distance_m = 0.0 if _point_in_polygon_xy(point_xy, polygon_points) else float(boundary_distance)
+            clearance_m = float(distance_m - float(radius_m))
             min_clearance_to_obstacle_m = (
                 clearance_m
                 if min_clearance_to_obstacle_m is None
                 else min(min_clearance_to_obstacle_m, clearance_m)
             )
             obstacle_frame_clearances.append((frame_index, clearance_m))
-            if footprint.intersects(poly):
+            if clearance_m <= 0.0:
                 frame_had_collision = True
                 collision_object_labels.add(str(obstacle.get("object_name")))
                 collision_object_types.add(str(obstacle.get("category_hint")))
@@ -2783,6 +4533,9 @@ def _audit_single_pair_row(
         "min_clearance_to_wall_m": min_clearance_to_wall_m,
         "human_collision_radius_m": float(radius_m),
         "human_collision_sample_stride": int(sample_stride),
+        "human_bounds_xy_half_extent_m": float(bounds_xy_half_extent_m),
+        "human_bounds_z_min_m": float(bounds_z_min_m),
+        "human_bounds_z_max_m": float(bounds_z_max_m),
         "frame_count": len(transformed_frames),
         **clearance_summary,
     }
@@ -2798,6 +4551,9 @@ def _filter_valid_pairs_by_human_scene_collision(
     reject_human_scene_collisions=True,
     min_required_wall_clearance_m=MIN_HUMAN_WALL_CLEARANCE_M,
     min_required_obstacle_clearance_m=MIN_HUMAN_OBSTACLE_CLEARANCE_M,
+    bounds_xy_half_extent_m=HUMAN_BOUNDS_XY_HALF_EXTENT_M,
+    bounds_z_min_m=HUMAN_BOUNDS_Z_MIN_M,
+    bounds_z_max_m=HUMAN_BOUNDS_Z_MAX_M,
 ):
     audited_rows = []
     filtered_valid_by_room = defaultdict(list)
@@ -2807,8 +4563,18 @@ def _filter_valid_pairs_by_human_scene_collision(
     kept_by_room = Counter()
     rejected_by_wall_clearance = Counter()
     rejected_by_obstacle_clearance = Counter()
+    progress_every = 100
+    total_rows = len(all_results)
+    input_pass_rows = sum(1 for row in all_results if bool(row.get("pass")))
 
-    for row in all_results:
+    print(
+        "BEDLAM360 planner progress: scene-collision audit start "
+        f"total_candidate_rows={total_rows} "
+        f"input_pass_rows={input_pass_rows} "
+        f"pre_collision_valid_single_pairs={sum(len(rows) for rows in valid_by_room.values())}",
+        flush=True,
+    )
+    for row_index, row in enumerate(all_results, start=1):
         audited_row = dict(row)
         geometry_entry = geometry_cache.get(row["pair_key"])
         if geometry_entry is None:
@@ -2826,12 +4592,25 @@ def _filter_valid_pairs_by_human_scene_collision(
                 sample_stride=sample_stride,
                 min_required_wall_clearance_m=min_required_wall_clearance_m,
                 min_required_obstacle_clearance_m=min_required_obstacle_clearance_m,
+                bounds_xy_half_extent_m=bounds_xy_half_extent_m,
+                bounds_z_min_m=bounds_z_min_m,
+                bounds_z_max_m=bounds_z_max_m,
             )
         audited_row["human_scene_collision_audit"] = audit
         audited_row["human_scene_collision_detected"] = bool(
             audit.get("human_scene_collision_detected", False)
         )
         audited_rows.append(audited_row)
+        if row_index == total_rows or row_index % progress_every == 0:
+            print(
+                "BEDLAM360 planner progress: scene-collision audit "
+                f"rows={row_index}/{total_rows} "
+                f"kept_valid_single_pairs={sum(kept_by_room.values())} "
+                f"rejected_scene_collision={sum(rejected_by_room.values())} "
+                f"rejected_wall={sum(rejected_by_wall_clearance.values())} "
+                f"rejected_obstacle={sum(rejected_by_obstacle_clearance.values())}",
+                flush=True,
+            )
         if not bool(row.get("pass")):
             continue
         if bool(audit.get("human_scene_collision_detected")) and bool(reject_human_scene_collisions):
@@ -2846,6 +4625,16 @@ def _filter_valid_pairs_by_human_scene_collision(
         kept_by_room[row["room"]] += 1
         if geometry_entry is not None:
             filtered_geometry_cache[row["pair_key"]] = geometry_entry
+
+    print(
+        "BEDLAM360 planner progress: scene-collision audit done "
+        f"rows={total_rows}/{total_rows} "
+        f"kept_valid_single_pairs={sum(kept_by_room.values())} "
+        f"rejected_scene_collision={sum(rejected_by_room.values())} "
+        f"rejected_wall={sum(rejected_by_wall_clearance.values())} "
+        f"rejected_obstacle={sum(rejected_by_obstacle_clearance.values())}",
+        flush=True,
+    )
 
     report = {
         "placement_attempt_count": len(all_results),
@@ -2863,6 +4652,9 @@ def _filter_valid_pairs_by_human_scene_collision(
         "human_collision_sample_stride": int(sample_stride),
         "min_required_wall_clearance_m": float(min_required_wall_clearance_m),
         "min_required_obstacle_clearance_m": float(min_required_obstacle_clearance_m),
+        "human_bounds_xy_half_extent_m": float(bounds_xy_half_extent_m),
+        "human_bounds_z_min_m": float(bounds_z_min_m),
+        "human_bounds_z_max_m": float(bounds_z_max_m),
         "valid_candidates_per_room": dict(sorted(kept_by_room.items())),
         "rejected_candidates_per_room": dict(sorted(rejected_by_room.items())),
         "rejected_by_wall_clearance_per_room": dict(sorted(rejected_by_wall_clearance.items())),
@@ -2884,6 +4676,9 @@ def _audit_manifest_human_scene_collisions(
     npz_trans_ground_axes=DEFAULT_NPZ_TRANS_GROUND_AXES,
     min_required_wall_clearance_m=MIN_HUMAN_WALL_CLEARANCE_M,
     min_required_obstacle_clearance_m=MIN_HUMAN_OBSTACLE_CLEARANCE_M,
+    bounds_xy_half_extent_m=HUMAN_BOUNDS_XY_HALF_EXTENT_M,
+    bounds_z_min_m=HUMAN_BOUNDS_Z_MIN_M,
+    bounds_z_max_m=HUMAN_BOUNDS_Z_MAX_M,
 ):
     output_dir = Path(output_dir)
     spawn_lookup = _spawn_pose_lookup(metadata)
@@ -2935,6 +4730,9 @@ def _audit_manifest_human_scene_collisions(
                     sample_stride=sample_stride,
                     min_required_wall_clearance_m=min_required_wall_clearance_m,
                     min_required_obstacle_clearance_m=min_required_obstacle_clearance_m,
+                    bounds_xy_half_extent_m=bounds_xy_half_extent_m,
+                    bounds_z_min_m=bounds_z_min_m,
+                    bounds_z_max_m=bounds_z_max_m,
                 )
                 human_audit["human_index"] = int(human_index)
             human_audits.append(human_audit)
@@ -2982,6 +4780,9 @@ def _audit_manifest_human_scene_collisions(
                 "min_clearance_to_wall_m": min_clearance_to_wall_m,
                 "human_collision_radius_m": float(radius_m),
                 "human_collision_sample_stride": int(sample_stride),
+                "human_bounds_xy_half_extent_m": float(bounds_xy_half_extent_m),
+                "human_bounds_z_min_m": float(bounds_z_min_m),
+                "human_bounds_z_max_m": float(bounds_z_max_m),
                 "rejected_by_wall_clearance": any(
                     bool(human_audit.get("rejected_by_wall_clearance")) for human_audit in human_audits
                 ),
@@ -3013,6 +4814,9 @@ def _audit_manifest_human_scene_collisions(
             "min_clearance_to_wall_m": min_clearance_to_wall_m,
             "human_collision_radius_m": float(radius_m),
             "human_collision_sample_stride": int(sample_stride),
+            "human_bounds_xy_half_extent_m": float(bounds_xy_half_extent_m),
+            "human_bounds_z_min_m": float(bounds_z_min_m),
+            "human_bounds_z_max_m": float(bounds_z_max_m),
             "rejected_by_wall_clearance": any(
                 bool(human_audit.get("rejected_by_wall_clearance")) for human_audit in human_audits
             ),
@@ -3126,6 +4930,9 @@ def _audit_manifest_human_scene_collisions(
     audited_manifest["human_scene_collision_reject_enabled"] = bool(reject_human_scene_collisions)
     audited_manifest["human_scene_collision_radius_m"] = float(radius_m)
     audited_manifest["human_scene_collision_sample_stride"] = int(sample_stride)
+    audited_manifest["human_bounds_xy_half_extent_m"] = float(bounds_xy_half_extent_m)
+    audited_manifest["human_bounds_z_min_m"] = float(bounds_z_min_m)
+    audited_manifest["human_bounds_z_max_m"] = float(bounds_z_max_m)
     audited_manifest["min_required_wall_clearance_m"] = float(min_required_wall_clearance_m)
     audited_manifest["min_required_obstacle_clearance_m"] = float(min_required_obstacle_clearance_m)
     audited_manifest["human_scene_collision_rejected_count"] = int(
@@ -3137,6 +4944,9 @@ def _audit_manifest_human_scene_collisions(
         "motion_payload_report": motion_payload_report,
         "human_collision_radius_m": float(radius_m),
         "human_collision_sample_stride": int(sample_stride),
+        "human_bounds_xy_half_extent_m": float(bounds_xy_half_extent_m),
+        "human_bounds_z_min_m": float(bounds_z_min_m),
+        "human_bounds_z_max_m": float(bounds_z_max_m),
         "min_required_wall_clearance_m": float(min_required_wall_clearance_m),
         "min_required_obstacle_clearance_m": float(min_required_obstacle_clearance_m),
         "reject_human_scene_collisions": bool(reject_human_scene_collisions),
@@ -3164,6 +4974,9 @@ def _audit_scenes_root_human_scene_collisions(
     npz_trans_ground_axes=DEFAULT_NPZ_TRANS_GROUND_AXES,
     min_required_wall_clearance_m=MIN_HUMAN_WALL_CLEARANCE_M,
     min_required_obstacle_clearance_m=MIN_HUMAN_OBSTACLE_CLEARANCE_M,
+    bounds_xy_half_extent_m=HUMAN_BOUNDS_XY_HALF_EXTENT_M,
+    bounds_z_min_m=HUMAN_BOUNDS_Z_MIN_M,
+    bounds_z_max_m=HUMAN_BOUNDS_Z_MAX_M,
 ):
     scenes_root = Path(scenes_root)
     scene_reports = []
@@ -3188,6 +5001,9 @@ def _audit_scenes_root_human_scene_collisions(
             npz_trans_ground_axes=npz_trans_ground_axes,
             min_required_wall_clearance_m=min_required_wall_clearance_m,
             min_required_obstacle_clearance_m=min_required_obstacle_clearance_m,
+            bounds_xy_half_extent_m=bounds_xy_half_extent_m,
+            bounds_z_min_m=bounds_z_min_m,
+            bounds_z_max_m=bounds_z_max_m,
         )
         report["scene_root"] = str(scene_root)
         report["metadata_path"] = str(metadata_path)
@@ -3204,6 +5020,9 @@ def _audit_scenes_root_human_scene_collisions(
         "scenes_root": str(scenes_root),
         "human_collision_radius_m": float(radius_m),
         "human_collision_sample_stride": int(sample_stride),
+        "human_bounds_xy_half_extent_m": float(bounds_xy_half_extent_m),
+        "human_bounds_z_min_m": float(bounds_z_min_m),
+        "human_bounds_z_max_m": float(bounds_z_max_m),
         "min_required_wall_clearance_m": float(min_required_wall_clearance_m),
         "min_required_obstacle_clearance_m": float(min_required_obstacle_clearance_m),
         "reject_human_scene_collisions": bool(reject_human_scene_collisions),
@@ -3243,7 +5062,154 @@ def _candidate_tiebreak_value(candidate_key, selection_seed):
     return rng.random()
 
 
-def _group_candidate_score(candidate, selected, spawn_lookup, selection_seed=0):
+def _interhuman_selection_bonus(group, interhuman_selection_weight=0.0, interhuman_selection_target_m=0.0):
+    distance_m = group.get("min_interhuman_distance_m")
+    if distance_m is None:
+        return 0.0
+    capped_distance_m = float(distance_m)
+    if float(interhuman_selection_target_m) > 0.0:
+        capped_distance_m = min(capped_distance_m, float(interhuman_selection_target_m))
+    return float(interhuman_selection_weight) * capped_distance_m
+
+
+def _rug_support_human_count(group):
+    count = 0
+    for human in group.get("humans", []):
+        support = human.get("support_surface")
+        if not isinstance(support, dict):
+            support = (human.get("spawn_pose") or {}).get("support_surface") or {}
+        if str(support.get("type") or "") == "rug":
+            count += 1
+    return count
+
+
+def _rug_support_signatures_from_humans(humans):
+    signatures = []
+    for human in humans or []:
+        support = human.get("support_surface")
+        if not isinstance(support, dict):
+            support = (human.get("spawn_pose") or {}).get("support_surface") or {}
+        if str(support.get("type") or "") != "rug":
+            continue
+        # Reuse is capped per physical rug. Including the spawn and motion made
+        # every placement unique, so the previous cap never actually fired.
+        signatures.append(str(support.get("object_name")))
+    return signatures
+
+
+def _rug_support_signatures_from_group(group):
+    return _rug_support_signatures_from_humans(group.get("humans", []))
+
+
+def _human_spawn_xy(human):
+    spawn_pose = human.get("spawn_pose") or {}
+    position = spawn_pose.get("position_xyz") or human.get("position_xyz_m") or []
+    if len(position) < 2:
+        return None
+    return (float(position[0]), float(position[1]))
+
+
+def _group_min_spawn_xy_distance_m(group):
+    points = [
+        point
+        for point in (_human_spawn_xy(human) for human in group.get("humans", []))
+        if point is not None
+    ]
+    if len(points) < 2:
+        return None
+    return min(
+        math.hypot(left[0] - right[0], left[1] - right[1])
+        for left_index, left in enumerate(points)
+        for right in points[left_index + 1:]
+    )
+
+
+def _filter_groups_by_min_spawn_distance(valid_groups_by_room, min_distance_m):
+    threshold_m = max(0.0, float(min_distance_m or 0.0))
+    if threshold_m <= 0.0:
+        return valid_groups_by_room, {"enabled": False, "threshold_m": threshold_m}
+    filtered = {}
+    room_rows = {}
+    for room_name, groups in valid_groups_by_room.items():
+        kept = []
+        rejected = []
+        for group in groups:
+            distance_m = _group_min_spawn_xy_distance_m(group)
+            if distance_m is not None and distance_m < threshold_m:
+                rejected.append(
+                    {
+                        "group_id": group.get("group_id"),
+                        "human_count": len(group.get("humans", [])),
+                        "min_spawn_distance_m": float(distance_m),
+                    }
+                )
+                continue
+            group["min_initial_spawn_distance_m"] = distance_m
+            kept.append(group)
+        filtered[room_name] = kept
+        room_rows[room_name] = {
+            "input_count": len(groups),
+            "kept_count": len(kept),
+            "rejected_count": len(rejected),
+            "first_rejected": rejected[:20],
+        }
+    return filtered, {
+        "enabled": True,
+        "threshold_m": threshold_m,
+        "rooms": room_rows,
+    }
+
+
+def _mean_matched_spawn_xy_distance(left_humans, right_humans):
+    if len(left_humans) != len(right_humans) or not left_humans:
+        return None
+    left_points = [_human_spawn_xy(human) for human in left_humans]
+    right_points = [_human_spawn_xy(human) for human in right_humans]
+    if any(point is None for point in left_points + right_points):
+        return None
+    best = None
+    for permutation in permutations(range(len(right_points))):
+        mean_distance = sum(
+            math.hypot(
+                left_points[index][0] - right_points[right_index][0],
+                left_points[index][1] - right_points[right_index][1],
+            )
+            for index, right_index in enumerate(permutation)
+        ) / float(len(left_points))
+        if best is None or mean_distance < best:
+            best = mean_distance
+    return best
+
+
+def _group_is_spatially_separated(group, selected, min_distance_m):
+    if float(min_distance_m or 0.0) <= 0.0:
+        return True
+    group_humans = group.get("humans", [])
+    for scene in selected:
+        if scene.get("room") != group.get("room"):
+            continue
+        scene_humans = scene.get("humans", [])
+        mean_distance = _mean_matched_spawn_xy_distance(group_humans, scene_humans)
+        if mean_distance is not None and mean_distance < float(min_distance_m):
+            return False
+    return True
+
+
+def _group_candidate_score(
+    candidate,
+    selected,
+    spawn_lookup,
+    selection_seed=0,
+    interhuman_selection_weight=0.0,
+    interhuman_selection_target_m=0.0,
+    rug_support_selection_weight=0.0,
+    max_rug_support_reuse=0,
+    selected_motion_usage_counts=None,
+    selected_identity_usage_counts=None,
+    max_selected_motion_usage_per_manifest=0,
+    max_selected_identity_usage_per_manifest=0,
+    min_selected_spawn_configuration_distance_m=0.0,
+):
     group = candidate["group"]
     humans = group["humans"]
     human_count = int(group.get("human_count", len(humans)))
@@ -3252,16 +5218,32 @@ def _group_candidate_score(candidate, selected, spawn_lookup, selection_seed=0):
         for scene in selected
         for human in scene["humans"]
     )
-    used_motions = Counter(
-        _normalize_motion_id(human["motion_id"])
+    used_spawn_positions = [
+        _human_spawn_xy(human)
         for scene in selected
-        for human in scene["humans"]
-    )
-    used_identities = Counter(
-        _motion_identity(human["motion_id"])
-        for scene in selected
-        for human in scene["humans"]
-    )
+        if scene.get("room") == group.get("room")
+        for human in scene.get("humans", [])
+    ]
+    used_spawn_positions = [point for point in used_spawn_positions if point is not None]
+    if selected_motion_usage_counts is not None:
+        # The manifest selector is called room-by-room, so local `selected`
+        # does not capture motions already consumed by previous rooms.
+        # Prefer the live manifest-wide counters when available.
+        used_motions = Counter(selected_motion_usage_counts)
+    else:
+        used_motions = Counter(
+            _normalize_motion_id(human["motion_id"])
+            for scene in selected
+            for human in scene["humans"]
+        )
+    if selected_identity_usage_counts is not None:
+        used_identities = Counter(selected_identity_usage_counts)
+    else:
+        used_identities = Counter(
+            _motion_identity(human["motion_id"])
+            for scene in selected
+            for human in scene["humans"]
+        )
     used_activities = Counter(
         human["activity_hint"]
         for scene in selected
@@ -3290,9 +5272,24 @@ def _group_candidate_score(candidate, selected, spawn_lookup, selection_seed=0):
         metadata_spawn_pose = spawn_lookup[spawn_pose_index]
         activity_hint = metadata_spawn_pose.get("activity_hint")
         group_activity_hints.append(activity_hint)
-        score += 100.0 if used_spawns[spawn_pose_index] == 0 else -20.0 * used_spawns[spawn_pose_index]
-        score += 80.0 if used_motions[motion_id] == 0 else -25.0 * used_motions[motion_id]
-        score += 45.0 if used_identities[identity_id] == 0 else -12.0 * used_identities[identity_id]
+        candidate_xy = _human_spawn_xy({"spawn_pose": metadata_spawn_pose})
+        if float(min_selected_spawn_configuration_distance_m or 0.0) > 0.0 and candidate_xy is not None:
+            min_selected_distance = min(
+                (
+                    math.hypot(candidate_xy[0] - selected_xy[0], candidate_xy[1] - selected_xy[1])
+                    for selected_xy in used_spawn_positions
+                ),
+                default=None,
+            )
+            if min_selected_distance is None or min_selected_distance >= float(min_selected_spawn_configuration_distance_m):
+                score += 100.0
+            else:
+                proximity = 1.0 - min_selected_distance / float(min_selected_spawn_configuration_distance_m)
+                score -= 20.0 + 120.0 * proximity
+        else:
+            score += 100.0 if used_spawns[spawn_pose_index] == 0 else -20.0 * used_spawns[spawn_pose_index]
+        score += 110.0 if used_motions[motion_id] == 0 else -55.0 * (used_motions[motion_id] ** 2)
+        score += 60.0 if used_identities[identity_id] == 0 else -22.0 * (used_identities[identity_id] ** 2)
         if activity_hint is not None:
             score += 10.0 if used_activities[activity_hint] == 0 else -2.0 * used_activities[activity_hint]
 
@@ -3314,6 +5311,12 @@ def _group_candidate_score(candidate, selected, spawn_lookup, selection_seed=0):
     score += 35.0 * max(0, human_count - 1)
     score -= 40.0 * room_human_count_counts[(group["room"], human_count)]
     score += float(group.get("min_interhuman_distance_m") or 0.0)
+    score += _interhuman_selection_bonus(
+        group,
+        interhuman_selection_weight=interhuman_selection_weight,
+        interhuman_selection_target_m=interhuman_selection_target_m,
+    )
+    score += float(rug_support_selection_weight) * float(_rug_support_human_count(group))
     score += _candidate_tiebreak_value(group["group_id"], selection_seed)
     return score
 
@@ -3335,8 +5338,30 @@ def _group_candidate_score_with_spatial(
     scale_diversity_weight=2.0,
     multi_depth_weight=2.0,
     spatial_selection_mode="legacy",
+    interhuman_selection_weight=0.0,
+    interhuman_selection_target_m=0.0,
+    rug_support_selection_weight=0.0,
+    max_rug_support_reuse=0,
+    selected_motion_usage_counts=None,
+    selected_identity_usage_counts=None,
+    max_selected_motion_usage_per_manifest=0,
+    max_selected_identity_usage_per_manifest=0,
+    min_selected_spawn_configuration_distance_m=0.0,
 ):
-    base_score = _group_candidate_score(candidate, selected, spawn_lookup, selection_seed)
+    base_score = _group_candidate_score(
+        candidate,
+        selected,
+        spawn_lookup,
+        selection_seed,
+        interhuman_selection_weight=interhuman_selection_weight,
+        interhuman_selection_target_m=interhuman_selection_target_m,
+        rug_support_selection_weight=rug_support_selection_weight,
+        selected_motion_usage_counts=selected_motion_usage_counts,
+        selected_identity_usage_counts=selected_identity_usage_counts,
+        max_selected_motion_usage_per_manifest=max_selected_motion_usage_per_manifest,
+        max_selected_identity_usage_per_manifest=max_selected_identity_usage_per_manifest,
+        min_selected_spawn_configuration_distance_m=min_selected_spawn_configuration_distance_m,
+    )
     group = candidate["group"]
     summary = _scene_spatial_camera_summary(
         metadata,
@@ -3463,9 +5488,35 @@ def _build_group_miniscene(
         "validation_summary": {
             "scene_collision_pass": True,
             "interhuman_mode": group.get("interhuman_mode"),
+            "interhuman_shape": group.get("interhuman_shape"),
+            "interhuman_capsule_radius_m": group.get("interhuman_capsule_radius_m"),
+            "interhuman_window_frames": group.get("interhuman_window_frames"),
             "min_interhuman_distance_m": group.get("min_interhuman_distance_m"),
+            "min_interhuman_root_xy_distance_m": group.get(
+                "min_interhuman_root_xy_distance_m"
+            ),
+            "min_interhuman_capsule_distance_m": group.get(
+                "min_interhuman_capsule_distance_m"
+            ),
+            "capsule_clearance_m": group.get("capsule_clearance_m"),
+            "min_interhuman_skeleton_distance_m": group.get(
+                "min_interhuman_skeleton_distance_m"
+            ),
+            "skeleton_clearance_m": group.get("skeleton_clearance_m"),
+            "skeleton_required_threshold_m": group.get("skeleton_required_threshold_m"),
+            "skeleton_left_segment": group.get("skeleton_left_segment"),
+            "skeleton_right_segment": group.get("skeleton_right_segment"),
             "min_interhuman_distance_frame_index": group.get(
                 "min_interhuman_distance_frame_index"
+            ),
+            "min_interhuman_distance_left_frame_index": group.get(
+                "min_interhuman_distance_left_frame_index"
+            ),
+            "min_interhuman_distance_right_frame_index": group.get(
+                "min_interhuman_distance_right_frame_index"
+            ),
+            "min_interhuman_distance_frame_offset": group.get(
+                "min_interhuman_distance_frame_offset"
             ),
             "interhuman_overlap_area_m2": group.get("interhuman_overlap_area_m2"),
         },
@@ -3535,6 +5586,15 @@ def _select_diverse_group_miniscenes(
     multi_depth_weight=2.0,
     spatial_selection_mode="legacy",
     return_candidate_pool=False,
+    interhuman_selection_weight=0.0,
+    interhuman_selection_target_m=0.0,
+    rug_support_selection_weight=0.0,
+    max_rug_support_reuse=0,
+    selected_motion_usage_counts=None,
+    selected_identity_usage_counts=None,
+    max_selected_motion_usage_per_manifest=0,
+    max_selected_identity_usage_per_manifest=0,
+    min_selected_spawn_configuration_distance_m=0.0,
 ):
     candidates = []
     for group in groups:
@@ -3560,10 +5620,89 @@ def _select_diverse_group_miniscenes(
     ] if return_candidate_pool else None
     selected = []
     remaining = list(candidates)
+    selected_motion_usage_counts = selected_motion_usage_counts if selected_motion_usage_counts is not None else Counter()
+    selected_identity_usage_counts = selected_identity_usage_counts if selected_identity_usage_counts is not None else Counter()
     while remaining and len(selected) < int(max_count):
+        eligible = [
+            candidate
+            for candidate in remaining
+            if _group_is_spatially_separated(
+                candidate["group"],
+                selected,
+                min_selected_spawn_configuration_distance_m,
+            )
+        ]
+        if not eligible:
+            print(
+                "BEDLAM360 planner progress: spatial selection exhausted "
+                f"room={room_name} "
+                f"selected_in_room={len(selected)} "
+                f"remaining_candidates={len(remaining)} "
+                f"min_configuration_distance_m={float(min_selected_spawn_configuration_distance_m):.3f}",
+                flush=True,
+            )
+            break
+        if int(max_rug_support_reuse or 0) > 0:
+            selected_rug_counts = Counter(
+                signature
+                for scene in selected
+                for signature in _rug_support_signatures_from_humans(scene.get("humans", []))
+            )
+            capped = []
+            for candidate in eligible:
+                signatures = _rug_support_signatures_from_group(candidate["group"])
+                if any(
+                    selected_rug_counts[signature] >= int(max_rug_support_reuse)
+                    for signature in signatures
+                ):
+                    continue
+                capped.append(candidate)
+            eligible = capped
+            if not eligible:
+                print(
+                    "BEDLAM360 planner progress: rug support reuse cap exhausted "
+                    f"room={room_name} "
+                    f"selected_in_room={len(selected)} "
+                    f"max_rug_support_reuse={int(max_rug_support_reuse)}",
+                    flush=True,
+                )
+                break
+        if int(max_selected_motion_usage_per_manifest or 0) > 0 or int(max_selected_identity_usage_per_manifest or 0) > 0:
+            capped = []
+            for candidate in eligible:
+                group_motion_counts = Counter(
+                    _normalize_motion_id(human.get("motion_id"))
+                    for human in candidate["group"].get("humans", [])
+                )
+                group_identity_counts = Counter(
+                    _motion_identity(human.get("motion_id"))
+                    for human in candidate["group"].get("humans", [])
+                )
+                if int(max_selected_motion_usage_per_manifest or 0) > 0 and any(
+                    selected_motion_usage_counts[motion_id] + count > int(max_selected_motion_usage_per_manifest)
+                    for motion_id, count in group_motion_counts.items()
+                ):
+                    continue
+                if int(max_selected_identity_usage_per_manifest or 0) > 0 and any(
+                    selected_identity_usage_counts[identity_id] + count > int(max_selected_identity_usage_per_manifest)
+                    for identity_id, count in group_identity_counts.items()
+                ):
+                    continue
+                capped.append(candidate)
+            eligible = capped
+            if not eligible:
+                print(
+                    "BEDLAM360 planner progress: manifest usage caps exhausted "
+                    f"room={room_name} "
+                    f"selected_in_room={len(selected)} "
+                    f"max_motion_usage={int(max_selected_motion_usage_per_manifest or 0)} "
+                    f"max_identity_usage={int(max_selected_identity_usage_per_manifest or 0)}",
+                    flush=True,
+                )
+                break
         if enable_spatial_camera_selection:
             best = max(
-                remaining,
+                eligible,
                 key=lambda candidate: (
                     _group_candidate_score_with_spatial(
                         metadata,
@@ -3582,6 +5721,14 @@ def _select_diverse_group_miniscenes(
                         scale_diversity_weight=scale_diversity_weight,
                         multi_depth_weight=multi_depth_weight,
                         spatial_selection_mode=spatial_selection_mode,
+                        interhuman_selection_weight=interhuman_selection_weight,
+                        interhuman_selection_target_m=interhuman_selection_target_m,
+                        rug_support_selection_weight=rug_support_selection_weight,
+                        selected_motion_usage_counts=selected_motion_usage_counts,
+                        selected_identity_usage_counts=selected_identity_usage_counts,
+                        max_selected_motion_usage_per_manifest=max_selected_motion_usage_per_manifest,
+                        max_selected_identity_usage_per_manifest=max_selected_identity_usage_per_manifest,
+                        min_selected_spawn_configuration_distance_m=min_selected_spawn_configuration_distance_m,
                     ),
                     int(candidate["group"].get("human_count", len(candidate["group"].get("humans", [])))),
                     float(candidate["group"].get("min_interhuman_distance_m") or 0.0),
@@ -3591,9 +5738,22 @@ def _select_diverse_group_miniscenes(
             )
         else:
             best = max(
-                remaining,
+                eligible,
                 key=lambda candidate: (
-                    _group_candidate_score(candidate, selected, spawn_lookup, selection_seed),
+                    _group_candidate_score(
+                        candidate,
+                        selected,
+                        spawn_lookup,
+                        selection_seed,
+                        interhuman_selection_weight=interhuman_selection_weight,
+                        interhuman_selection_target_m=interhuman_selection_target_m,
+                        rug_support_selection_weight=rug_support_selection_weight,
+                        selected_motion_usage_counts=selected_motion_usage_counts,
+                        selected_identity_usage_counts=selected_identity_usage_counts,
+                        max_selected_motion_usage_per_manifest=max_selected_motion_usage_per_manifest,
+                        max_selected_identity_usage_per_manifest=max_selected_identity_usage_per_manifest,
+                        min_selected_spawn_configuration_distance_m=min_selected_spawn_configuration_distance_m,
+                    ),
                     int(candidate["group"].get("human_count", len(candidate["group"].get("humans", [])))),
                     float(candidate["group"].get("min_interhuman_distance_m") or 0.0),
                     _candidate_tiebreak_value(candidate["group"]["group_id"], selection_seed),
@@ -3618,6 +5778,9 @@ def _select_diverse_group_miniscenes(
             azimuth_bin_count=azimuth_bin_count,
         )
         selected.append(scene)
+        for human in scene.get("humans", []):
+            selected_motion_usage_counts[_normalize_motion_id(human.get("motion_id"))] += 1
+            selected_identity_usage_counts[_motion_identity(human.get("motion_id"))] += 1
         remaining.remove(best)
     if return_candidate_pool:
         return selected, candidate_pool
@@ -3653,6 +5816,13 @@ def _build_miniscene_manifest(
     enable_spatial_dedup=False,
     spatial_dedup_xy_threshold_m=0.4,
     spatial_dedup_report_only=False,
+    interhuman_selection_weight=0.0,
+    interhuman_selection_target_m=0.0,
+    rug_support_selection_weight=0.0,
+    max_rug_support_reuse=0,
+    max_selected_motion_usage_per_manifest=0,
+    max_selected_identity_usage_per_manifest=0,
+    min_selected_spawn_configuration_distance_m=0.3,
 ):
     spawn_lookup = _spawn_pose_lookup(metadata)
     room_names = sorted(room.get("name") for room in metadata.get("rooms", []))
@@ -3661,6 +5831,8 @@ def _build_miniscene_manifest(
     single_count = 0
     multi_count = 0
     selected_human_count_distribution = Counter()
+    selected_motion_usage_counts_live = Counter()
+    selected_identity_usage_counts_live = Counter()
     multi_candidate_pool = []
     min_human_count = int(min_human_count)
     max_human_count = max(int(max_human_count), min_human_count)
@@ -3703,6 +5875,15 @@ def _build_miniscene_manifest(
             multi_depth_weight=multi_depth_weight,
             spatial_selection_mode=spatial_selection_mode,
             return_candidate_pool=bool(enable_spatial_dedup),
+            interhuman_selection_weight=interhuman_selection_weight,
+            interhuman_selection_target_m=interhuman_selection_target_m,
+            rug_support_selection_weight=rug_support_selection_weight,
+            max_rug_support_reuse=max_rug_support_reuse,
+            selected_motion_usage_counts=selected_motion_usage_counts_live,
+            selected_identity_usage_counts=selected_identity_usage_counts_live,
+            max_selected_motion_usage_per_manifest=max_selected_motion_usage_per_manifest,
+            max_selected_identity_usage_per_manifest=max_selected_identity_usage_per_manifest,
+            min_selected_spawn_configuration_distance_m=min_selected_spawn_configuration_distance_m,
         )
         if enable_spatial_dedup:
             room_multis, room_candidate_pool = room_multis_result
@@ -3733,6 +5914,10 @@ def _build_miniscene_manifest(
             enable_spatial_dedup=enable_spatial_dedup,
             spatial_dedup_xy_threshold_m=spatial_dedup_xy_threshold_m,
             spatial_dedup_report_only=spatial_dedup_report_only,
+            max_rug_support_reuse=max_rug_support_reuse,
+            max_multi_human_per_room=max_two_human_per_room,
+            max_selected_motion_usage_per_manifest=max_selected_motion_usage_per_manifest,
+            max_selected_identity_usage_per_manifest=max_selected_identity_usage_per_manifest,
         )
         kept_multi_ids = {scene.get("miniscene_id") for scene in deduped_multi_scenes}
         miniscenes = [
@@ -3812,8 +5997,15 @@ def _build_miniscene_manifest(
         "enable_spatial_dedup": bool(enable_spatial_dedup),
         "spatial_dedup_xy_threshold_m": float(spatial_dedup_xy_threshold_m),
         "spatial_dedup_report_only": bool(spatial_dedup_report_only),
+        "interhuman_selection_weight": float(interhuman_selection_weight),
+        "interhuman_selection_target_m": float(interhuman_selection_target_m),
+        "rug_support_selection_weight": float(rug_support_selection_weight),
+        "max_rug_support_reuse": int(max_rug_support_reuse),
         "max_single_per_room": int(max_single_per_room),
         "max_two_human_per_room": int(max_two_human_per_room),
+        "max_selected_motion_usage_per_manifest": int(max_selected_motion_usage_per_manifest or 0),
+        "max_selected_identity_usage_per_manifest": int(max_selected_identity_usage_per_manifest or 0),
+        "min_selected_spawn_configuration_distance_m": float(min_selected_spawn_configuration_distance_m or 0.0),
         "min_human_count": min_human_count,
         "max_human_count": max_human_count,
         "selection_seed": int(selection_seed),
@@ -3848,6 +6040,9 @@ def _print_manifest_summary(manifest):
     print(f"Selected two-human count: {manifest.get('selected_two_human_count', 0)}")
     print(f"Selected three-human count: {manifest.get('selected_three_human_count', 0)}")
     print(f"Selected four-human count: {manifest.get('selected_four_human_count', 0)}")
+    human_count_distribution = manifest.get("selected_human_count_distribution") or {}
+    if human_count_distribution:
+        print(f"Selected human-count distribution: {human_count_distribution}")
     print(
         "Selected multi-human scenes with duplicate motion IDs: "
         f"{manifest.get('selected_multi_human_duplicate_motion_count', 0)}"
@@ -3898,12 +6093,55 @@ def main():
         default="synchronized",
     )
     parser.add_argument("--interhuman-margin-m", type=float, default=0.05)
+    parser.add_argument(
+        "--interhuman-shape",
+        choices=("root_xy", "capsule_3d", "smplx_skeleton"),
+        default="root_xy",
+    )
+    parser.add_argument(
+        "--interhuman-capsule-radius-m",
+        type=float,
+        default=CAPSULE_RADIUS_M,
+    )
+    parser.add_argument("--interhuman-window-frames", type=int, default=3)
+    parser.add_argument("--max-interhuman-pair-attempts-per-room", type=int, default=0)
+    parser.add_argument("--target-interhuman-two-human-groups-per-room", type=int, default=0)
+    parser.add_argument("--max-multihuman-clique-combos-per-room-size", type=int, default=0)
+    parser.add_argument("--interhuman-selection-weight", type=float, default=0.0)
+    parser.add_argument("--interhuman-selection-target-m", type=float, default=0.0)
+    parser.add_argument(
+        "--min-selected-interhuman-spawn-distance-m",
+        type=float,
+        default=1.5,
+        help="Minimum initial root distance between any two humans selected in one mini-scene.",
+    )
+    parser.add_argument("--rug-support-selection-weight", type=float, default=0.0)
+    parser.add_argument("--smplx-model-dir", type=Path, default=DEFAULT_SMPLX_MODEL_DIR)
+    parser.add_argument("--smplx-skeleton-cache-dir", type=Path, default=None)
+    parser.add_argument("--smplx-skeleton-batch-size", type=int, default=256)
     parser.add_argument("--near-miss-limit", type=int, default=50)
     parser.add_argument("--max-single-per-room", type=int, default=0)
-    parser.add_argument("--max-two-human-per-room", type=int, default=5)
+    parser.add_argument("--max-two-human-per-room", type=int, default=20)
+    parser.add_argument("--max-selected-motion-usage-per-manifest", type=int, default=0)
+    parser.add_argument("--max-selected-identity-usage-per-manifest", type=int, default=0)
     parser.add_argument("--max-motion-roots-tested", type=int, default=None)
     parser.add_argument("--motion-root-selection-seed", type=int, default=0)
     parser.add_argument("--placement-search-seed", type=int, default=0)
+    parser.add_argument(
+        "--spawn-yaw-prior-mode",
+        choices=("none", "room_center"),
+        default="none",
+        help="Prioritize spawn yaws that point toward the room center, especially near walls.",
+    )
+    parser.add_argument("--spawn-yaw-prior-near-wall-m", type=float, default=1.0)
+    parser.add_argument("--spawn-yaw-prior-top-k-per-room", type=int, default=12)
+    parser.add_argument(
+        "--bedlam-forward-yaw-offset-deg",
+        type=float,
+        default=0.0,
+        help="Offset applied to room-center yaw priors to match the visual BEDLAM forward direction.",
+    )
+    parser.add_argument("--add-center-facing-yaws", action="store_true", default=False)
     parser.add_argument(
         "--prefer-identity-diversity",
         action="store_true",
@@ -3917,6 +6155,10 @@ def main():
     parser.add_argument("--spawn-yaw-sweep-deg", type=str, default="0")
     parser.add_argument("--extra-free-space-spawn-samples", type=int, default=0)
     parser.add_argument("--free-space-sampling-seed", type=int, default=0)
+    parser.add_argument("--enable-rug-spawn-surfaces", action="store_true", default=False)
+    parser.add_argument("--rug-spawn-samples-per-surface", type=int, default=1)
+    parser.add_argument("--rug-support-margin-m", type=float, default=CAPSULE_RADIUS_M)
+    parser.add_argument("--max-rug-support-reuse", type=int, default=1)
     parser.add_argument("--min-spawn-wall-clearance-m", type=float, default=MIN_HUMAN_WALL_CLEARANCE_M)
     parser.add_argument(
         "--min-spawn-obstacle-clearance-m",
@@ -3943,8 +6185,17 @@ def main():
     )
     parser.add_argument("--motion-diversity-weight", type=float, default=1.0)
     parser.add_argument("--enable-spatial-dedup", action="store_true", default=False)
-    parser.add_argument("--spatial-dedup-xy-threshold-m", type=float, default=0.4)
+    parser.add_argument("--spatial-dedup-xy-threshold-m", type=float, default=0.3)
     parser.add_argument("--spatial-dedup-report-only", action="store_true", default=False)
+    parser.add_argument(
+        "--min-selected-spawn-configuration-distance-m",
+        type=float,
+        default=0.3,
+        help=(
+            "Minimum mean matched XY displacement between selected multi-human "
+            "spawn configurations in the same room."
+        ),
+    )
     parser.add_argument(
         "--motion-set-mode",
         choices=("all", "starterpack_only"),
@@ -3977,6 +6228,14 @@ def main():
         type=float,
         default=MIN_HUMAN_OBSTACLE_CLEARANCE_M,
     )
+    parser.add_argument(
+        "--human-bounds-xy-half-extent-m",
+        type=float,
+        default=HUMAN_BOUNDS_XY_HALF_EXTENT_M,
+        help="Planner-side square half-extent used to approximate Unreal runtime human bounds in XY. Set 0 to disable.",
+    )
+    parser.add_argument("--human-bounds-z-min-m", type=float, default=HUMAN_BOUNDS_Z_MIN_M)
+    parser.add_argument("--human-bounds-z-max-m", type=float, default=HUMAN_BOUNDS_Z_MAX_M)
     parser.add_argument("--audit-scenes-root", type=Path, default=None)
     parser.add_argument("--write-audited-manifests", action="store_true", default=False)
     args = parser.parse_args()
@@ -3992,6 +6251,9 @@ def main():
             npz_trans_ground_axes=args.npz_trans_ground_axes,
             min_required_wall_clearance_m=args.min_human_wall_clearance_m,
             min_required_obstacle_clearance_m=args.min_human_obstacle_clearance_m,
+            bounds_xy_half_extent_m=args.human_bounds_xy_half_extent_m,
+            bounds_z_min_m=args.human_bounds_z_min_m,
+            bounds_z_max_m=args.human_bounds_z_max_m,
         )
         aggregate_path = Path(args.audit_scenes_root) / "v3_human_scene_collision_audit_report.json"
         _write_json(aggregate_path, aggregate)
@@ -4037,6 +6299,11 @@ def main():
         free_space_sampling_seed=args.free_space_sampling_seed,
         min_spawn_wall_clearance_m=args.min_spawn_wall_clearance_m,
         min_spawn_obstacle_clearance_m=args.min_spawn_obstacle_clearance_m,
+        enable_rug_spawn_surfaces=args.enable_rug_spawn_surfaces,
+        rug_spawn_samples_per_surface=args.rug_spawn_samples_per_surface,
+        rug_support_margin_m=args.rug_support_margin_m,
+        add_center_facing_yaws=args.add_center_facing_yaws,
+        bedlam_forward_yaw_offset_deg=args.bedlam_forward_yaw_offset_deg,
     )
     _write_json(spawn_augmentation_report_path, spawn_augmentation_report)
 
@@ -4082,6 +6349,13 @@ def main():
                 "motion_ids": None,
                 "motion_ids_by_identity": None,
             },
+            interhuman_selection_weight=args.interhuman_selection_weight,
+            interhuman_selection_target_m=args.interhuman_selection_target_m,
+            rug_support_selection_weight=args.rug_support_selection_weight,
+            max_rug_support_reuse=args.max_rug_support_reuse,
+            max_selected_motion_usage_per_manifest=args.max_selected_motion_usage_per_manifest,
+            max_selected_identity_usage_per_manifest=args.max_selected_identity_usage_per_manifest,
+            min_selected_spawn_configuration_distance_m=args.min_selected_spawn_configuration_distance_m,
         )
         valid_by_room_before = dict(valid_by_room)
         valid_groups_by_room_before = dict(valid_groups_by_room)
@@ -4125,6 +6399,13 @@ def main():
             enable_spatial_dedup=args.enable_spatial_dedup,
             spatial_dedup_xy_threshold_m=args.spatial_dedup_xy_threshold_m,
             spatial_dedup_report_only=args.spatial_dedup_report_only,
+            interhuman_selection_weight=args.interhuman_selection_weight,
+            interhuman_selection_target_m=args.interhuman_selection_target_m,
+            rug_support_selection_weight=args.rug_support_selection_weight,
+            max_rug_support_reuse=args.max_rug_support_reuse,
+            max_selected_motion_usage_per_manifest=args.max_selected_motion_usage_per_manifest,
+            max_selected_identity_usage_per_manifest=args.max_selected_identity_usage_per_manifest,
+            min_selected_spawn_configuration_distance_m=args.min_selected_spawn_configuration_distance_m,
         )
         manifest, human_scene_collision_audit_report = _audit_manifest_human_scene_collisions(
             metadata,
@@ -4137,6 +6418,9 @@ def main():
             npz_trans_ground_axes=args.npz_trans_ground_axes,
             min_required_wall_clearance_m=args.min_human_wall_clearance_m,
             min_required_obstacle_clearance_m=args.min_human_obstacle_clearance_m,
+            bounds_xy_half_extent_m=args.human_bounds_xy_half_extent_m,
+            bounds_z_min_m=args.human_bounds_z_min_m,
+            bounds_z_max_m=args.human_bounds_z_max_m,
         )
         _write_json(manifest_path, manifest)
         _write_json(
@@ -4150,7 +6434,10 @@ def main():
                 metadata,
                 valid_two_by_room,
                 args.interhuman_mode,
+                args.interhuman_shape,
                 args.interhuman_margin_m,
+                args.interhuman_capsule_radius_m,
+                args.interhuman_window_frames,
             ),
         )
         _write_json(
@@ -4160,7 +6447,10 @@ def main():
                 metadata,
                 valid_groups_by_room,
                 args.interhuman_mode,
+                args.interhuman_shape,
                 args.interhuman_margin_m,
+                args.interhuman_capsule_radius_m,
+                args.interhuman_window_frames,
             ),
         )
         _write_json(
@@ -4232,6 +6522,10 @@ def main():
     motion_set_report["motion_root_filter"] = motion_root_filter_report
     motion_set_report["resolved_motion_root_report"] = resolved_motion_root_report
 
+    smplx_skeleton_cache_dir = args.smplx_skeleton_cache_dir
+    if smplx_skeleton_cache_dir is None and str(args.interhuman_shape) == "smplx_skeleton":
+        smplx_skeleton_cache_dir = args.output_dir / "_smplx_collision_skeletons"
+
     motion_payloads, all_results, valid_by_room, geometry_cache = _build_single_pair_cache(
         metadata,
         motion_root_paths,
@@ -4239,6 +6533,16 @@ def main():
         max_valid_placements_per_motion=args.max_valid_placements_per_motion,
         max_valid_placements_per_room=args.max_valid_placements_per_room,
         placement_search_seed=args.placement_search_seed,
+        spawn_yaw_prior_mode=args.spawn_yaw_prior_mode,
+        spawn_yaw_near_wall_m=args.spawn_yaw_prior_near_wall_m,
+        spawn_yaw_prior_top_k_per_room=args.spawn_yaw_prior_top_k_per_room,
+        bedlam_forward_yaw_offset_deg=args.bedlam_forward_yaw_offset_deg,
+        interhuman_shape=args.interhuman_shape,
+        smplx_skeleton_cache_dir=smplx_skeleton_cache_dir,
+        smplx_model_dir=args.smplx_model_dir,
+        npz_root=args.npz_root,
+        npz_trans_ground_axes=args.npz_trans_ground_axes,
+        smplx_skeleton_batch_size=args.smplx_skeleton_batch_size,
     )
     (
         valid_by_room,
@@ -4254,6 +6558,9 @@ def main():
         reject_human_scene_collisions=args.reject_human_scene_collisions,
         min_required_wall_clearance_m=args.min_human_wall_clearance_m,
         min_required_obstacle_clearance_m=args.min_human_obstacle_clearance_m,
+        bounds_xy_half_extent_m=args.human_bounds_xy_half_extent_m,
+        bounds_z_min_m=args.human_bounds_z_min_m,
+        bounds_z_max_m=args.human_bounds_z_max_m,
     )
     audited_all_results = list(scene_collision_filter_report.get("audited_results", all_results))
     (
@@ -4265,10 +6572,31 @@ def main():
         valid_by_room,
         geometry_cache,
         interhuman_mode=args.interhuman_mode,
+        interhuman_shape=args.interhuman_shape,
         interhuman_margin_m=args.interhuman_margin_m,
+        interhuman_capsule_radius_m=args.interhuman_capsule_radius_m,
+        interhuman_window_frames=args.interhuman_window_frames,
         near_miss_limit=args.near_miss_limit,
         max_human_count=args.max_human_count,
         allow_duplicate_motion_in_group=args.allow_duplicate_motion_in_group,
+        max_interhuman_pair_attempts_per_room=args.max_interhuman_pair_attempts_per_room,
+        target_interhuman_two_human_groups_per_room=args.target_interhuman_two_human_groups_per_room,
+        max_multihuman_clique_combos_per_room_size=args.max_multihuman_clique_combos_per_room_size,
+    )
+    valid_groups_by_room, intra_scene_spawn_filter_report = _filter_groups_by_min_spawn_distance(
+        valid_groups_by_room,
+        args.min_selected_interhuman_spawn_distance_m,
+    )
+    valid_two_by_room = {
+        room_name: [group for group in groups if len(group.get("humans", [])) == 2]
+        for room_name, groups in valid_groups_by_room.items()
+    }
+    _write_json(args.output_dir / "intra_scene_spawn_distance_filter_report.json", intra_scene_spawn_filter_report)
+    print(
+        "BEDLAM360 planner: intra-scene spawn-distance filter "
+        f"threshold_m={float(args.min_selected_interhuman_spawn_distance_m):.3f} "
+        f"kept={sum(len(groups) for groups in valid_groups_by_room.values())}",
+        flush=True,
     )
     prefilter_valid_by_room = dict(valid_by_room)
     prefilter_valid_groups_by_room = dict(valid_groups_by_room)
@@ -4293,6 +6621,13 @@ def main():
             "motion_ids_by_identity": None,
         },
         enable_spatial_camera_selection=False,
+        interhuman_selection_weight=args.interhuman_selection_weight,
+        interhuman_selection_target_m=args.interhuman_selection_target_m,
+        rug_support_selection_weight=args.rug_support_selection_weight,
+        max_rug_support_reuse=args.max_rug_support_reuse,
+        max_selected_motion_usage_per_manifest=args.max_selected_motion_usage_per_manifest,
+        max_selected_identity_usage_per_manifest=args.max_selected_identity_usage_per_manifest,
+        min_selected_spawn_configuration_distance_m=args.min_selected_spawn_configuration_distance_m,
     )
     valid_by_room = _filter_valid_by_room_by_allowed_motion_ids(
         valid_by_room,
@@ -4318,7 +6653,10 @@ def main():
             metadata,
             valid_two_by_room,
             args.interhuman_mode,
+            args.interhuman_shape,
             args.interhuman_margin_m,
+            args.interhuman_capsule_radius_m,
+            args.interhuman_window_frames,
         ),
     )
     _write_json(
@@ -4328,7 +6666,10 @@ def main():
             metadata,
             valid_groups_by_room,
             args.interhuman_mode,
+            args.interhuman_shape,
             args.interhuman_margin_m,
+            args.interhuman_capsule_radius_m,
+            args.interhuman_window_frames,
         ),
     )
     _write_json(
@@ -4339,7 +6680,10 @@ def main():
             failed_near_misses_by_room,
             room_stats,
             args.interhuman_mode,
+            args.interhuman_shape,
             args.interhuman_margin_m,
+            args.interhuman_capsule_radius_m,
+            args.interhuman_window_frames,
         ),
     )
     _write_json(
@@ -4366,6 +6710,20 @@ def main():
                 "max_valid_placements_per_motion": int(args.max_valid_placements_per_motion),
                 "max_valid_placements_per_room": int(args.max_valid_placements_per_room),
                 "placement_search_seed": int(args.placement_search_seed),
+                "spawn_yaw_prior_mode": str(args.spawn_yaw_prior_mode),
+                "spawn_yaw_prior_near_wall_m": float(args.spawn_yaw_prior_near_wall_m),
+                "spawn_yaw_prior_top_k_per_room": int(args.spawn_yaw_prior_top_k_per_room),
+                "interhuman_shape": str(args.interhuman_shape),
+                "interhuman_margin_m": float(args.interhuman_margin_m),
+                "interhuman_window_frames": int(args.interhuman_window_frames),
+                "interhuman_selection_weight": float(args.interhuman_selection_weight),
+                "interhuman_selection_target_m": float(args.interhuman_selection_target_m),
+                "rug_support_selection_weight": float(args.rug_support_selection_weight),
+                "smplx_model_dir": str(args.smplx_model_dir),
+                "smplx_skeleton_cache_dir": None
+                if smplx_skeleton_cache_dir is None
+                else str(smplx_skeleton_cache_dir),
+                "smplx_skeleton_batch_size": int(args.smplx_skeleton_batch_size),
             },
             "planning_runtime_seconds": float(time.perf_counter() - planning_start_time),
         },
@@ -4398,6 +6756,13 @@ def main():
         enable_spatial_dedup=args.enable_spatial_dedup,
         spatial_dedup_xy_threshold_m=args.spatial_dedup_xy_threshold_m,
         spatial_dedup_report_only=args.spatial_dedup_report_only,
+        interhuman_selection_weight=args.interhuman_selection_weight,
+        interhuman_selection_target_m=args.interhuman_selection_target_m,
+        rug_support_selection_weight=args.rug_support_selection_weight,
+        max_rug_support_reuse=args.max_rug_support_reuse,
+        max_selected_motion_usage_per_manifest=args.max_selected_motion_usage_per_manifest,
+        max_selected_identity_usage_per_manifest=args.max_selected_identity_usage_per_manifest,
+        min_selected_spawn_configuration_distance_m=args.min_selected_spawn_configuration_distance_m,
     )
     manifest, human_scene_collision_audit_report = _audit_manifest_human_scene_collisions(
         metadata,
@@ -4410,6 +6775,9 @@ def main():
         npz_trans_ground_axes=args.npz_trans_ground_axes,
         min_required_wall_clearance_m=args.min_human_wall_clearance_m,
         min_required_obstacle_clearance_m=args.min_human_obstacle_clearance_m,
+        bounds_xy_half_extent_m=args.human_bounds_xy_half_extent_m,
+        bounds_z_min_m=args.human_bounds_z_min_m,
+        bounds_z_max_m=args.human_bounds_z_max_m,
     )
     _write_json(manifest_path, manifest)
     _write_json(

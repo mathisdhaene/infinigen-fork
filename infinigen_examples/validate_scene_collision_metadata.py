@@ -93,6 +93,13 @@ def _find_room_obstacles(metadata, room_name):
     ]
 
 
+def _support_surface_name(spawn_pose):
+    support = spawn_pose.get("support_surface") or {}
+    if str(support.get("type") or "") != "rug":
+        return None
+    return support.get("object_name")
+
+
 def _nearest_obstacle(
     obstacles,
     origin_xy,
@@ -844,6 +851,7 @@ def _evaluate_motion_root_pair(metadata, spawn_index, motion_root_payload):
     spawn_z = float(spawn_pose["position_xyz"][2])
     spawn_yaw = float(spawn_pose.get("yaw") or 0.0)
     target_name = spawn_pose.get("target_object")
+    support_surface_name = _support_surface_name(spawn_pose)
     obstacles = _find_room_obstacles(metadata, room_name)
     eroded_room_poly = room_poly.buffer(-CAPSULE_RADIUS_M)
 
@@ -859,7 +867,7 @@ def _evaluate_motion_root_pair(metadata, spawn_index, motion_root_payload):
         radius_m=CAPSULE_RADIUS_M,
         height_band_m=CAPSULE_HEIGHT_M,
         base_z_m=spawn_z,
-        target_name=target_name,
+        target_name=support_surface_name or target_name,
         allow_target_object=True,
     )
     trajectory_result["transformed_frames"] = transformed_frames
