@@ -38,6 +38,9 @@ MOTION_SET_MODE = "starterpack_only"
 STARTERPACK_WHITELIST_PATH = Path(
     "/media/mathis/PANO/bedlam2_render/config/whitelist_animations_starterpack.json"
 )
+TRAINING_WHITELIST_PATH = Path(
+    "/media/mathis/PANO/bedlam2_render/config/whitelist_animations_training.json"
+)
 MIN_HUMAN_WALL_CLEARANCE_M = 0.8
 MIN_HUMAN_OBSTACLE_CLEARANCE_M = 0.25
 HUMAN_BOUNDS_XY_HALF_EXTENT_M = 0.45
@@ -420,7 +423,9 @@ def _transform_skeleton_frames_to_spawn(skeleton_frames, spawn_pose):
         joints = {}
         for joint_name, xyz in (frame.get("joints_m") or {}).items():
             x = float(xyz[0])
-            y = float(xyz[1])
+            # Cached ground coordinates are SMPL-X (X, Z). BEDLAM imports
+            # SMPL +Z as Unreal +Y, corresponding to Infinigen -Y.
+            y = -float(xyz[1])
             z = float(xyz[2]) if len(xyz) >= 3 else 0.0
             joints[joint_name] = [
                 float(spawn_xy[0] + c * x - s * y),
@@ -437,7 +442,7 @@ def _transform_skeleton_frames_to_spawn(skeleton_frames, spawn_pose):
     return transformed
 
 
-def _load_allowed_motion_ids(motion_set_mode, starterpack_whitelist_path):
+def _load_allowed_motion_ids(motion_set_mode, motion_whitelist_path):
     motion_set_mode = str(motion_set_mode or "all")
     if motion_set_mode == "all":
         return None, {
@@ -447,9 +452,9 @@ def _load_allowed_motion_ids(motion_set_mode, starterpack_whitelist_path):
             "motion_ids": None,
             "motion_ids_by_identity": None,
         }
-    if motion_set_mode != "starterpack_only":
+    if motion_set_mode not in {"starterpack_only", "training_full"}:
         raise RuntimeError(f"Unsupported motion set mode: {motion_set_mode}")
-    whitelist_path = Path(starterpack_whitelist_path)
+    whitelist_path = Path(motion_whitelist_path)
     payload = json.loads(whitelist_path.read_text(encoding="utf-8"))
     allowed = set()
     by_identity = {}
@@ -660,7 +665,7 @@ def _resolve_motion_root_paths(
         report["selected_count"] = len(selected_paths)
         return selected_paths, report
 
-    if motion_set_mode == "starterpack_only" and allowed_motion_ids:
+    if motion_set_mode in {"starterpack_only", "training_full"} and allowed_motion_ids:
         selected_ids = _select_motion_ids_for_testing(
             sorted(allowed_motion_ids),
             max_motion_roots_tested=max_motion_roots_tested,
@@ -674,7 +679,7 @@ def _resolve_motion_root_paths(
             npz_root=npz_root,
             npz_trans_ground_axes=npz_trans_ground_axes,
         )
-        report["selection_source"] = "starterpack_auto_export"
+        report["selection_source"] = f"{motion_set_mode}_auto_export"
         report["selected_motion_ids"] = selected_ids
         report["selected_count"] = len(selected_paths)
         report["auto_export"] = auto_report
@@ -2566,7 +2571,7 @@ def _candidate_generation_diagnostics(
 
     return {
         "motion_set_mode": motion_set_report.get("motion_set_mode"),
-        "starterpack_motion_id_count": len(allowed_motion_ids) if allowed_motion_ids else None,
+        "motion_whitelist_id_count": len(allowed_motion_ids) if allowed_motion_ids else None,
         "resolved_motion_root_report": resolved_motion_root_report,
         "total_motion_ids_considered": len(all_motion_ids),
         "tested_motion_id_count": sum(1 for row in diagnostics_rows if row["tested_in_collision_planner"]),
@@ -2591,7 +2596,7 @@ def _candidate_generation_diagnostics(
     }
 
 
-def _starterpack_manifest_filter_report(
+def _motion_set_manifest_filter_report(
     metadata,
     motion_set_report,
     prefilter_manifest,
@@ -2644,7 +2649,7 @@ def _starterpack_manifest_filter_report(
     dropped_scene_ids = sorted(set(prefilter_scene_ids) - set(kept_scene_ids))
 
     return {
-        "phase": "starterpack_only_manifest_generation",
+        "phase": f"{motion_set_report.get('motion_set_mode', 'all')}_manifest_generation",
         "motion_set": motion_set_report,
         "kept_scene_count": len(kept_scene_ids),
         "kept_scene_ids": kept_scene_ids,
@@ -6198,13 +6203,19 @@ def main():
     )
     parser.add_argument(
         "--motion-set-mode",
-        choices=("all", "starterpack_only"),
+        choices=("all", "starterpack_only", "training_full"),
         default=MOTION_SET_MODE,
     )
     parser.add_argument(
         "--starterpack-whitelist",
         type=Path,
         default=STARTERPACK_WHITELIST_PATH,
+    )
+    parser.add_argument(
+        "--motion-whitelist",
+        type=Path,
+        default=None,
+        help="Whitelist for constrained motion-set modes; overrides --starterpack-whitelist.",
     )
     parser.add_argument(
         "--allow-duplicate-motion-in-group",
@@ -6281,7 +6292,7 @@ def main():
     valid_multi_human_path = args.output_dir / "valid_multi_human_groups_by_room.json"
     failed_two_human_path = args.output_dir / "failed_two_human_near_misses.json"
     motion_set_ids_path = args.output_dir / "renderable_motion_ids.json"
-    starterpack_report_path = args.output_dir / "starterpack_manifest_filter_report.json"
+    motion_set_filter_report_path = args.output_dir / "motion_set_manifest_filter_report.json"
     candidate_generation_diagnostics_path = args.output_dir / "candidate_generation_diagnostics.json"
     human_scene_collision_audit_report_path = args.output_dir / "human_scene_collision_audit_report.json"
     spawn_augmentation_report_path = args.output_dir / "spawn_augmentation_report.json"
@@ -6289,6 +6300,8 @@ def main():
     spatial_dedup_report_path = args.output_dir / "spatial_dedup_report.json"
     if args.motion_set_mode == "starterpack_only":
         manifest_path = args.output_dir / "bedlam360_infinigen_miniscenes_starterpack_only.json"
+    elif args.motion_set_mode == "training_full":
+        manifest_path = args.output_dir / "bedlam360_infinigen_miniscenes_training_full.json"
     else:
         manifest_path = args.output_dir / "bedlam360_infinigen_miniscenes.json"
 
@@ -6307,9 +6320,16 @@ def main():
     )
     _write_json(spawn_augmentation_report_path, spawn_augmentation_report)
 
+    motion_whitelist_path = args.motion_whitelist
+    if motion_whitelist_path is None:
+        motion_whitelist_path = (
+            TRAINING_WHITELIST_PATH
+            if args.motion_set_mode == "training_full"
+            else args.starterpack_whitelist
+        )
     allowed_motion_ids, motion_set_report = _load_allowed_motion_ids(
         args.motion_set_mode,
-        args.starterpack_whitelist,
+        motion_whitelist_path,
     )
     camera_distance_bins_m = _parse_float_list(args.camera_distance_bins)
     _write_json(motion_set_ids_path, motion_set_report)
@@ -6454,8 +6474,8 @@ def main():
             ),
         )
         _write_json(
-            starterpack_report_path,
-            _starterpack_manifest_filter_report(
+            motion_set_filter_report_path,
+            _motion_set_manifest_filter_report(
                 metadata,
                 motion_set_report,
                 prefilter_manifest,
@@ -6486,7 +6506,7 @@ def main():
         _print_manifest_summary(manifest)
         print("")
         print(f"renderable_motion_ids.json: {motion_set_ids_path}")
-        print(f"starterpack_manifest_filter_report.json: {starterpack_report_path}")
+        print(f"motion_set_manifest_filter_report.json: {motion_set_filter_report_path}")
         if args.enable_spatial_camera_audit or args.enable_spatial_camera_selection:
             print(f"spatial_camera_audit_report.json: {spatial_camera_audit_report_path}")
         if args.enable_spatial_dedup:
@@ -6513,7 +6533,7 @@ def main():
         raise RuntimeError(
             "--motion-root-dir or at least one --motion-root is required unless "
             "--valid-single-json/--valid-two-human-json are provided. "
-            "In starterpack_only mode you can also omit them and use auto-export from NPZ."
+            "In constrained whitelist modes you can also omit them and use auto-export from NPZ."
         )
     motion_root_paths, motion_root_filter_report = _filter_motion_root_paths_by_allowed_ids(
         motion_root_paths,
@@ -6785,8 +6805,8 @@ def main():
         human_scene_collision_audit_report,
     )
     _write_json(
-        starterpack_report_path,
-        _starterpack_manifest_filter_report(
+        motion_set_filter_report_path,
+        _motion_set_manifest_filter_report(
             metadata,
             motion_set_report,
             prefilter_manifest,
@@ -6825,7 +6845,7 @@ def main():
     )
     print("")
     print(f"renderable_motion_ids.json: {motion_set_ids_path}")
-    print(f"starterpack_manifest_filter_report.json: {starterpack_report_path}")
+    print(f"motion_set_manifest_filter_report.json: {motion_set_filter_report_path}")
     print(f"valid_single_pairs_by_room.json: {valid_single_path}")
     print(f"all_single_pair_results.json: {all_single_path}")
     print(f"valid_two_human_groups_by_room.json: {valid_two_human_path}")
