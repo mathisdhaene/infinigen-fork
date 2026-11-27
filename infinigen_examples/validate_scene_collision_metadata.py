@@ -4,6 +4,12 @@ import math
 from pathlib import Path
 
 import numpy as np
+try:
+    from infinigen_examples import bedlam360_proxy_geometry as proxy_geometry
+except ModuleNotFoundError as exc:
+    if exc.name != "infinigen_examples":
+        raise
+    import bedlam360_proxy_geometry as proxy_geometry
 from shapely.geometry import LineString, Point, Polygon, mapping, shape
 
 
@@ -14,7 +20,7 @@ DEFAULT_BEDLAM_NPZ_ROOT = Path(
 )
 DEFAULT_BATCH_SUMMARY_NAME = "batch_collision_results.json"
 DEFAULT_NPZ_TRANS_GROUND_AXES = "xz"
-ROOT_EXPORT_SCHEMA_VERSION = 2
+ROOT_EXPORT_SCHEMA_VERSION = 3
 
 
 def _load_metadata(path):
@@ -204,7 +210,7 @@ def _axis_angle_to_rotation_matrix(axis_angle):
 
 def _yaw_from_axis_angle(axis_angle):
     rot = _axis_angle_to_rotation_matrix(axis_angle)
-    return float(math.atan2(rot[1, 0], rot[0, 0]))
+    return float(math.atan2(rot[2, 0], rot[0, 0]))  # +X projected onto source XZ (Y-up).
 
 
 def _extract_global_orient(poses_array):
@@ -287,6 +293,8 @@ def export_motion_root_from_npz(
             "npz_path": str(npz_path),
         },
         "root_export_schema_version": int(ROOT_EXPORT_SCHEMA_VERSION),
+        "source_reference": proxy_geometry.source_reference(trans[0, :3], len(trans)),
+        "proxy_contract": proxy_geometry.CONTRACT,
         "normalization": {
             "first_frame_translation_subtracted": True,
             "first_frame_yaw_neutralized": True,
@@ -413,25 +421,12 @@ def _collect_motion_root_paths(motion_root_args=None, motion_root_dir=None):
     return paths
 
 
-def _transform_motion_root_to_spawn(frames, spawn_xy, spawn_yaw_rad):
-    points_xy = []
-    transformed_frames = []
-    for frame in frames:
-        local_xy = (float(frame["root_x_m"]), float(frame["root_y_m"]))
-        rotated = _rotate_xy(local_xy, spawn_yaw_rad)
-        world_xy = (float(spawn_xy[0]) + rotated[0], float(spawn_xy[1]) + rotated[1])
-        points_xy.append(world_xy)
-        transformed_frames.append(
-            {
-                "frame_index": int(frame["frame_index"]),
-                "time_sec": float(frame["time_sec"]),
-                "world_x_m": float(world_xy[0]),
-                "world_y_m": float(world_xy[1]),
-                "world_z_m": float(frame.get("root_z_m", 0.0)),
-                "world_yaw_rad": float(spawn_yaw_rad + float(frame.get("root_yaw_rad", 0.0))),
-            }
-        )
-    return points_xy, transformed_frames
+def _transform_motion_root_to_spawn(payload, spawn_xy, spawn_yaw_rad):
+    """Convert a full versioned payload; bare frame lists lack normalization."""
+    transformed = proxy_geometry.world_root_frames(
+        payload, [float(spawn_xy[0]), float(spawn_xy[1]), 0.0], spawn_yaw_rad
+    )
+    return [(row["world_x_m"], row["world_y_m"]) for row in transformed], transformed
 
 
 def _validate_trajectory(
@@ -856,7 +851,7 @@ def _evaluate_motion_root_pair(metadata, spawn_index, motion_root_payload):
     eroded_room_poly = room_poly.buffer(-CAPSULE_RADIUS_M)
 
     points_xy, transformed_frames = _transform_motion_root_to_spawn(
-        motion_root_payload["frames"], spawn_xy, spawn_yaw
+        motion_root_payload, spawn_xy, spawn_yaw
     )
     trajectory_result = _validate_trajectory(
         name="bedlam_motion_root",

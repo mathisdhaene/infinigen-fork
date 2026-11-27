@@ -10,6 +10,7 @@ from pathlib import Path
 from statistics import median
 
 import numpy as np
+from infinigen_examples import bedlam360_proxy_geometry as proxy_geometry
 from shapely.geometry import Point, Polygon
 
 from infinigen_examples.validate_scene_collision_metadata import (
@@ -129,7 +130,7 @@ def _root_cache_validation(
     }
     if cached_schema is None:
         return False, "missing_schema_version", metadata
-    if int(cached_schema) < int(ROOT_EXPORT_SCHEMA_VERSION):
+    if int(cached_schema) not in (2, ROOT_EXPORT_SCHEMA_VERSION):
         return False, "stale_schema_version", metadata
     if not cached_axes:
         return False, "missing_trans_ground_axes", metadata
@@ -366,7 +367,9 @@ def _export_smplx_collision_skeleton_from_npz(
             "npz_path": str(npz_path),
             "smplx_model_dir": str(smplx_model_dir),
         },
-        "schema_version": 1,
+        "schema_version": 2,
+        "source_reference": proxy_geometry.source_reference(trans[0, :3], len(trans)),
+        "proxy_contract": proxy_geometry.CONTRACT,
         "trans_ground_axes": str(npz_trans_ground_axes),
         "normalization": {
             "first_frame_translation_subtracted": True,
@@ -411,35 +414,11 @@ def _load_or_export_smplx_collision_skeleton(
     )
 
 
-def _transform_skeleton_frames_to_spawn(skeleton_frames, spawn_pose):
-    spawn_xyz = spawn_pose.get("position_xyz") or [0.0, 0.0, 0.0]
-    spawn_xy = (float(spawn_xyz[0]), float(spawn_xyz[1]))
-    base_z = float(spawn_xyz[2]) if len(spawn_xyz) >= 3 else 0.0
-    spawn_yaw = float(spawn_pose.get("yaw") or 0.0)
-    c = math.cos(spawn_yaw)
-    s = math.sin(spawn_yaw)
-    transformed = []
-    for frame in skeleton_frames or []:
-        joints = {}
-        for joint_name, xyz in (frame.get("joints_m") or {}).items():
-            x = float(xyz[0])
-            # Cached ground coordinates are SMPL-X (X, Z). BEDLAM imports
-            # SMPL +Z as Unreal +Y, corresponding to Infinigen -Y.
-            y = -float(xyz[1])
-            z = float(xyz[2]) if len(xyz) >= 3 else 0.0
-            joints[joint_name] = [
-                float(spawn_xy[0] + c * x - s * y),
-                float(spawn_xy[1] + s * x + c * y),
-                float(base_z + z),
-            ]
-        transformed.append(
-            {
-                "frame_index": int(frame.get("frame_index", len(transformed))),
-                "time_sec": float(frame.get("time_sec", 0.0)),
-                "joints_m": joints,
-            }
-        )
-    return transformed
+def _transform_skeleton_frames_to_spawn(payload, spawn_pose):
+    return proxy_geometry.world_skeleton_frames(
+        payload, list(spawn_pose.get("position_xyz") or [0., 0., 0.]),
+        float(spawn_pose.get("yaw") or 0.)
+    )
 
 
 def _load_allowed_motion_ids(motion_set_mode, motion_whitelist_path):
@@ -2735,11 +2714,13 @@ def _build_single_pair_cache(
     npz_root=DEFAULT_BEDLAM_NPZ_ROOT,
     npz_trans_ground_axes=DEFAULT_NPZ_TRANS_GROUND_AXES,
     smplx_skeleton_batch_size=256,
+    proxy_playback=None,
 ):
     motion_payloads = []
     skeleton_payloads_by_motion_id = {}
     for motion_root_path in motion_root_paths:
         payload = _load_motion_root_json(motion_root_path)
+        payload["_proxy_playback"] = dict(proxy_playback or {})
         motion_payloads.append((Path(motion_root_path), payload))
         if str(interhuman_shape) == "smplx_skeleton":
             motion_id = _motion_id_from_payload(payload, fallback_path=motion_root_path)
@@ -2754,6 +2735,8 @@ def _build_single_pair_cache(
                 )
             )
 
+    for skeleton in skeleton_payloads_by_motion_id.values():
+        skeleton["_proxy_playback"] = dict(proxy_playback or {})
     all_results = []
     valid_by_room = defaultdict(list)
     geometry_cache = {}
@@ -2825,7 +2808,7 @@ def _build_single_pair_cache(
                         skeleton_payloads_by_motion_id.get(
                             _normalize_motion_id(motion_id),
                             {},
-                        ).get("frames", []),
+                        ),
                         spawn_pose,
                     ) if str(interhuman_shape) == "smplx_skeleton" else [],
                     "row": row,
@@ -3195,17 +3178,18 @@ def _frame_base_z_m(frame, base_z_m):
 
 
 def _frame_capsule_segment_3d(frame, base_z_m, capsule_height_m):
-    pelvis = (
+    # Ground-anchored vertical proxy, not anatomical joint zero.
+    root_anchor = (
         float(frame["world_x_m"]),
         float(frame["world_y_m"]),
         _frame_base_z_m(frame, base_z_m),
     )
     head = (
-        pelvis[0],
-        pelvis[1],
-        pelvis[2] + float(capsule_height_m),
+        root_anchor[0],
+        root_anchor[1],
+        root_anchor[2] + float(capsule_height_m),
     )
-    return pelvis, head
+    return root_anchor, head
 
 
 def _dot3(left, right):
@@ -3383,19 +3367,27 @@ def _synchronized_interhuman_metrics(
     right_skeleton_frames = list(right_skeleton_frames or [])
     if str(interhuman_shape) == "smplx_skeleton" and (not left_skeleton_frames or not right_skeleton_frames):
         return None
-    sample_count = max(len(left_frames), len(right_frames))
+    if len(left_frames) != len(right_frames):
+        raise ValueError("Inter-human proxies must share a timeline; normalized-length sampling is unsupported")
+    if any(a.get("frame_index") != b.get("frame_index") for a, b in zip(left_frames, right_frames)):
+        raise ValueError("Inter-human timeline indices differ")
+    if left_skeleton_frames and len(left_skeleton_frames) != len(left_frames) or right_skeleton_frames and len(right_skeleton_frames) != len(right_frames):
+        raise ValueError("Skeleton/root timelines differ")
+    for roots, skeleton in [(left_frames, left_skeleton_frames), (right_frames, right_skeleton_frames)]:
+        for index, root in enumerate(roots):
+            if "frame_index" not in root or abs(float(root.get("timeline_time_seconds", root.get("time_sec", -1))) - int(root["frame_index"])/30.) > 1e-8:
+                raise ValueError("Explicit 30Hz timeline coordinates required")
+            if index and int(root["frame_index"]) != int(roots[index-1]["frame_index"])+1:
+                raise ValueError("Nonuniform inter-human timeline unsupported")
+            if skeleton and (skeleton[index].get("frame_index") != root["frame_index"] or abs(float(skeleton[index].get("timeline_time_seconds", skeleton[index].get("time_sec", -1))) - int(root["frame_index"])/30.) > 1e-8):
+                raise ValueError("Skeleton/root timestamps differ")
+    sample_count = len(left_frames)
     temporal_window_frames = max(0, int(temporal_window_frames))
     best = None
     for normalized_index in range(sample_count):
-        left_frame_index, left_frame = _normalized_frame_sample(
-            left_frames, normalized_index, sample_count
-        )
-        _, left_skeleton_frame = _normalized_frame_sample(
-            left_skeleton_frames, normalized_index, sample_count
-        ) if left_skeleton_frames else (None, None)
-        right_center_frame_index, _ = _normalized_frame_sample(
-            right_frames, normalized_index, sample_count
-        )
+        left_frame_index, left_frame = normalized_index, left_frames[normalized_index]
+        left_skeleton_frame = left_skeleton_frames[normalized_index] if left_skeleton_frames else None
+        right_center_frame_index = normalized_index
         right_start = max(0, right_center_frame_index - temporal_window_frames)
         right_end = min(
             len(right_frames) - 1,
@@ -3405,10 +3397,7 @@ def _synchronized_interhuman_metrics(
             right_frame = right_frames[right_frame_index]
             right_skeleton_frame = None
             if right_skeleton_frames:
-                skeleton_index = min(
-                    len(right_skeleton_frames) - 1,
-                    int(round(right_frame_index * (len(right_skeleton_frames) - 1) / max(1, len(right_frames) - 1))),
-                )
+                skeleton_index = right_frame_index
                 right_skeleton_frame = right_skeleton_frames[skeleton_index]
             distance_metrics = _interhuman_frame_metrics(
                 left_frame,
@@ -3432,10 +3421,13 @@ def _synchronized_interhuman_metrics(
                 "skeleton_required_threshold_m": distance_metrics.get("skeleton_required_threshold_m"),
                 "skeleton_left_segment": distance_metrics.get("skeleton_left_segment"),
                 "skeleton_right_segment": distance_metrics.get("skeleton_right_segment"),
-                "normalized_frame_index": int(normalized_index),
-                "left_frame_index": int(left_frame_index),
-                "right_frame_index": int(right_frame_index),
-                "right_center_frame_index": int(right_center_frame_index),
+                "normalized_frame_index": int(normalized_index),  # Legacy field: array offset only.
+                "timeline_frame_index": int(left_frame["frame_index"]),
+                "timeline_time_seconds": int(left_frame["frame_index"])/30.,
+                "synchronization_policy": "common_timeline_grid",
+                "left_frame_index": int(left_frame["frame_index"]),
+                "right_frame_index": int(right_frame["frame_index"]),
+                "right_center_frame_index": int(right_frames[right_center_frame_index]["frame_index"]),
                 "frame_offset": int(right_frame_index - right_center_frame_index),
                 "temporal_window_frames": int(temporal_window_frames),
                 "interhuman_shape": str(interhuman_shape),
@@ -3466,7 +3458,39 @@ def _build_multi_human_groups(
     valid_groups_by_room = {}
     failed_near_misses_by_room = {}
     room_stats = {}
-    max_human_count = max(2, int(max_human_count))
+    max_human_count = int(max_human_count)
+    if max_human_count < 2:
+        # A single-human planner must not enter the O(N^2) inter-human
+        # grouping stage at all.  Keep the per-room reports complete so the
+        # rest of the planner can consume the same shape of result.
+        for room_name, valid_rows in valid_by_room.items():
+            valid_two_human_groups_by_room[room_name] = []
+            valid_groups_by_room[room_name] = []
+            failed_near_misses_by_room[room_name] = []
+            room_stats[room_name] = {
+                "valid_single_pairs": len(valid_rows),
+                "attempted_two_human_pairs": 0,
+                "valid_two_human_groups": 0,
+                "valid_multi_human_groups": 0,
+                "valid_group_count_by_human_count": {},
+                "interhuman_shape": str(interhuman_shape),
+                "interhuman_capsule_radius_m": float(interhuman_capsule_radius_m),
+                "required_threshold_m": None,
+                "required_threshold_policy": "disabled_for_single_human_mode",
+                "max_min_distance_m": None,
+                "median_min_distance_m": None,
+            }
+        print(
+            "BEDLAM360 planner progress: interhuman grouping skipped "
+            f"max_human_count={max_human_count}",
+            flush=True,
+        )
+        return (
+            valid_two_human_groups_by_room,
+            valid_groups_by_room,
+            failed_near_misses_by_room,
+            room_stats,
+        )
     for room_name, valid_rows in valid_by_room.items():
         room_groups = []
         pair_groups = []
@@ -3798,7 +3822,20 @@ def _expand_pair_groups_to_multi_groups(
     max_human_count=4,
     allow_duplicate_motion_in_group=False,
 ):
-    max_human_count = max(2, int(max_human_count))
+    max_human_count = int(max_human_count)
+    if max_human_count < 2:
+        return (
+            {room_name: [] for room_name in valid_by_room},
+            {room_name: [] for room_name in valid_by_room},
+            {
+                room_name: {
+                    "valid_single_pairs": len(valid_rows),
+                    "valid_two_human_groups": 0,
+                    "valid_multi_human_groups": 0,
+                }
+                for room_name, valid_rows in valid_by_room.items()
+            },
+        )
     valid_groups_by_room = {}
     room_stats = {}
     for room_name, valid_rows in valid_by_room.items():
@@ -3863,7 +3900,7 @@ def _expand_pair_groups_to_multi_groups(
     return valid_groups_by_room, room_stats
 
 
-def _valid_single_pairs_payload(metadata_path, metadata, valid_by_room):
+def _valid_single_pairs_payload(metadata_path, metadata, valid_by_room, proxy_playback=None):
     rooms_payload = []
     grouped_spawns = _group_spawn_poses_by_room(metadata)
     room_names = sorted(room.get("name") for room in metadata.get("rooms", []))
@@ -3878,6 +3915,8 @@ def _valid_single_pairs_payload(metadata_path, metadata, valid_by_room):
         )
     return {
         "scene_path": str(metadata_path),
+        "proxy_contract": proxy_geometry.CONTRACT,
+        "proxy_playback": dict(proxy_playback or {}),
         "capsule_radius_m": CAPSULE_RADIUS_M,
         "capsule_height_m": CAPSULE_HEIGHT_M,
         "room_count": len(metadata.get("rooms", [])),
@@ -4160,6 +4199,7 @@ def _motion_payload_cache_from_manifest(
         normalized_motion_id = _normalize_motion_id(
             _motion_id_from_payload(payload, fallback_path=motion_root_path)
         )
+        payload["_proxy_playback"] = {"frame_start": manifest.get("frame_start", 0), "frame_end": manifest.get("frame_end", 149), "motion_loop_mode": manifest.get("motion_loop_mode", "pingpong")}
         payload_by_motion_id[normalized_motion_id] = payload
         source_paths[normalized_motion_id] = str(motion_root_path)
     return payload_by_motion_id, {
@@ -4221,7 +4261,7 @@ def _audit_human_scene_collision(
     )
     spawn_yaw = float(spawn_pose.get("yaw") or 0.0)
     points_xy, transformed_frames = _transform_motion_root_to_spawn(
-        motion_root_payload["frames"],
+        motion_root_payload,
         spawn_xy,
         spawn_yaw,
     )
@@ -5045,12 +5085,12 @@ def _audit_scenes_root_human_scene_collisions(
 def _single_candidate_score(candidate, selected, spawn_lookup):
     row = candidate["row"]
     spawn_pose = spawn_lookup[row["spawn_index"]]
-    used_spawns = {scene["humans"][0]["spawn_pose_index"] for scene in selected}
+    used_xy = [scene["humans"][0]["position_xyz_m"][:2] for scene in selected]
     used_motions = {scene["humans"][0]["motion_id"] for scene in selected}
     used_activities = {scene["humans"][0]["activity_hint"] for scene in selected}
     used_sources = {scene["humans"][0]["source"] for scene in selected}
     score = 0.0
-    if row["spawn_index"] not in used_spawns:
+    if not used_xy or min(math.dist(spawn_pose["position_xyz"][:2], xy) for xy in used_xy) > 1e-6:
         score += 100.0
     if row["motion_id"] not in used_motions:
         score += 30.0
@@ -5539,33 +5579,66 @@ def _build_group_miniscene(
 
 
 def _select_diverse_single_miniscenes(
-    room_name, rows, spawn_lookup, max_count, frame_start, frame_end
+    room_name, rows, spawn_lookup, max_count, frame_start, frame_end,
+    selected_motion_usage_counts=None, selected_identity_usage_counts=None,
+    max_selected_motion_usage_per_manifest=0, max_selected_identity_usage_per_manifest=0,
+    min_selected_spawn_configuration_distance_m=0.0,
 ):
-    candidates = [{"row": row} for row in rows]
+    motions = selected_motion_usage_counts if selected_motion_usage_counts is not None else Counter()
+    identities = selected_identity_usage_counts if selected_identity_usage_counts is not None else Counter()
     selected = []
-    remaining = list(candidates)
+    remaining = [{"row": row} for row in rows]
+    distance = float(min_selected_spawn_configuration_distance_m)
     while remaining and len(selected) < int(max_count):
-        best = max(
-            remaining,
-            key=lambda candidate: (
-                _single_candidate_score(candidate, selected, spawn_lookup),
-                -candidate["row"]["spawn_index"],
-                candidate["row"]["motion_id"],
-            ),
-        )
-        ordinal = len(selected)
-        selected.append(
-            _build_single_miniscene(
-                room_name,
-                ordinal,
-                best["row"],
-                spawn_lookup,
-                frame_start,
-                frame_end,
-            )
-        )
+        eligible = []
+        for candidate in remaining:
+            row = candidate["row"]
+            mid = _normalize_motion_id(row["motion_id"])
+            identity = _motion_identity(mid)
+            if max_selected_motion_usage_per_manifest and motions[mid] >= max_selected_motion_usage_per_manifest:
+                continue
+            if max_selected_identity_usage_per_manifest and identities[identity] >= max_selected_identity_usage_per_manifest:
+                continue
+            xy = spawn_lookup[row["spawn_index"]]["position_xyz"][:2]
+            if distance > 0 and any(math.dist(xy, scene["humans"][0]["position_xyz_m"][:2]) < distance - 1e-9 for scene in selected):
+                continue
+            eligible.append(candidate)
+        if not eligible:
+            break
+        best = max(eligible, key=lambda candidate: (
+            _single_candidate_score(candidate, selected, spawn_lookup),
+            -candidate["row"]["spawn_index"], candidate["row"]["motion_id"],
+        ))
+        scene = _build_single_miniscene(room_name, len(selected), best["row"], spawn_lookup, frame_start, frame_end)
+        selected.append(scene)
+        mid = _normalize_motion_id(best["row"]["motion_id"])
+        motions[mid] += 1
+        identities[_motion_identity(mid)] += 1
         remaining.remove(best)
     return selected
+
+
+def _validate_selection_constraints(manifest):
+    """Admission for newly constructed manifests; historical files stay untouched."""
+    motions = Counter(_normalize_motion_id(h["motion_id"]) for s in manifest["miniscenes"] for h in s["humans"])
+    identities = Counter(_motion_identity(h["motion_id"]) for s in manifest["miniscenes"] for h in s["humans"])
+    for label, counts, key in [("motion", motions, "max_selected_motion_usage_per_manifest"), ("identity", identities, "max_selected_identity_usage_per_manifest")]:
+        cap = int(manifest.get(key, 0))
+        if cap < 0 or cap and any(n > cap for n in counts.values()):
+            raise ValueError("Declared hard " + label + " cap violated")
+    distance = float(manifest.get("min_selected_spawn_configuration_distance_m", 0.))
+    if not math.isfinite(distance) or distance < 0:
+        raise ValueError("Invalid physical spawn distance")
+    singles = defaultdict(list)
+    for scene in manifest["miniscenes"]:
+        if len(scene["humans"]) == 1:
+            xy = scene["humans"][0]["position_xyz_m"][:2]
+            if distance > 0 and any(math.dist(xy, other) < distance - 1e-9 for other in singles[scene["room"]]):
+                raise ValueError("Declared mono XY separation violated")
+            singles[scene["room"]].append(xy)
+    if dict(sorted(motions.items())) != manifest["selected_motion_usage_counts"] or dict(sorted(identities.items())) != manifest["selected_identity_usage_counts"]:
+        raise ValueError("Usage metadata differs from selected assignments")
+    return manifest
 
 
 def _select_diverse_group_miniscenes(
@@ -5828,7 +5901,14 @@ def _build_miniscene_manifest(
     max_selected_motion_usage_per_manifest=0,
     max_selected_identity_usage_per_manifest=0,
     min_selected_spawn_configuration_distance_m=0.3,
+    max_scenes_per_room=0,
+    human_scene_mode="legacy",
+    motion_loop_mode="pingpong",
 ):
+    if min(max_selected_motion_usage_per_manifest, max_selected_identity_usage_per_manifest) < 0:
+        raise ValueError("Usage caps must be nonnegative")
+    if not math.isfinite(float(min_selected_spawn_configuration_distance_m)) or min_selected_spawn_configuration_distance_m < 0:
+        raise ValueError("Physical spawn distance must be finite and nonnegative")
     spawn_lookup = _spawn_pose_lookup(metadata)
     room_names = sorted(room.get("name") for room in metadata.get("rooms", []))
     miniscenes = []
@@ -5842,15 +5922,32 @@ def _build_miniscene_manifest(
     min_human_count = int(min_human_count)
     max_human_count = max(int(max_human_count), min_human_count)
     for room_name in room_names:
+        room_scene_budget = int(max_scenes_per_room or 0)
+        single_selection_limit = int(max_single_per_room)
+        multi_selection_limit = int(max_two_human_per_room)
+        if room_scene_budget > 0:
+            # The two explicit quotas make mixed mode deterministic while the
+            # total budget remains a hard per-room ceiling.  A caller that
+            # needs a different balance can set the two quotas explicitly.
+            single_selection_limit = min(single_selection_limit, room_scene_budget)
+            multi_selection_limit = min(
+                multi_selection_limit,
+                max(0, room_scene_budget - single_selection_limit),
+            )
         room_singles = []
-        if min_human_count <= 1 and int(max_single_per_room) > 0:
+        if min_human_count <= 1 and single_selection_limit > 0:
             room_singles = _select_diverse_single_miniscenes(
                 room_name,
                 valid_single_by_room.get(room_name, []),
                 spawn_lookup,
-                max_single_per_room,
+                single_selection_limit,
                 frame_start,
                 frame_end,
+                selected_motion_usage_counts=selected_motion_usage_counts_live,
+                selected_identity_usage_counts=selected_identity_usage_counts_live,
+                max_selected_motion_usage_per_manifest=max_selected_motion_usage_per_manifest,
+                max_selected_identity_usage_per_manifest=max_selected_identity_usage_per_manifest,
+                min_selected_spawn_configuration_distance_m=min_selected_spawn_configuration_distance_m,
             )
         room_groups = [
             group
@@ -5862,7 +5959,7 @@ def _build_miniscene_manifest(
             room_name,
             room_groups,
             spawn_lookup,
-            max_two_human_per_room,
+            multi_selection_limit,
             frame_start,
             frame_end,
             selection_seed=selection_seed,
@@ -5994,7 +6091,11 @@ def _build_miniscene_manifest(
         for room_name, row in selected_per_room.items()
         if int(row["total"]) == 0
     )
-    return {
+    return _validate_selection_constraints({
+        "selection_contract_version": 2,
+        "motion_loop_mode": str(motion_loop_mode),
+        "proxy_contract": proxy_geometry.CONTRACT,
+        "spatial_distance_reference": "spawn_XY_metres_per_room__yaw_ignored",
         "scene_path": str(scene_path),
         "motion_set": motion_set_report,
         "enable_spatial_camera_selection": bool(enable_spatial_camera_selection),
@@ -6011,6 +6112,8 @@ def _build_miniscene_manifest(
         "max_selected_motion_usage_per_manifest": int(max_selected_motion_usage_per_manifest or 0),
         "max_selected_identity_usage_per_manifest": int(max_selected_identity_usage_per_manifest or 0),
         "min_selected_spawn_configuration_distance_m": float(min_selected_spawn_configuration_distance_m or 0.0),
+        "max_scenes_per_room": int(max_scenes_per_room or 0),
+        "human_scene_mode": str(human_scene_mode),
         "min_human_count": min_human_count,
         "max_human_count": max_human_count,
         "selection_seed": int(selection_seed),
@@ -6033,7 +6136,7 @@ def _build_miniscene_manifest(
         "total_selected_miniscenes": len(miniscenes),
         "spatial_dedup_report": spatial_dedup_report,
         "miniscenes": miniscenes,
-    }
+    })
 
 
 def _print_manifest_summary(manifest):
@@ -6154,7 +6257,27 @@ def main():
     )
     parser.add_argument("--min-human-count", type=int, default=2)
     parser.add_argument("--max-human-count", type=int, default=4)
+    parser.add_argument(
+        "--human-scene-mode",
+        choices=("legacy", "single_only", "mixed_1_2", "two_only"),
+        default="legacy",
+        help=(
+            "Scene population policy. single_only skips all inter-human pair "
+            "testing; mixed_1_2 allows one or two humans; two_only requires "
+            "exactly two. Explicit V2 modes cap the maximum at two humans."
+        ),
+    )
+    parser.add_argument(
+        "--max-scenes-per-room",
+        type=int,
+        default=0,
+        help=(
+            "Hard total mini-scene cap per room. Zero preserves the legacy "
+            "independent single/multi quotas."
+        ),
+    )
     parser.add_argument("--selection-seed", type=int, default=0)
+    parser.add_argument("--motion-loop-mode", choices=("pingpong", "none"), default="pingpong")
     parser.add_argument("--frame-start", type=int, default=12)
     parser.add_argument("--frame-end", type=int, default=18)
     parser.add_argument("--spawn-yaw-sweep-deg", type=str, default="0")
@@ -6251,6 +6374,36 @@ def main():
     parser.add_argument("--write-audited-manifests", action="store_true", default=False)
     args = parser.parse_args()
 
+    # Keep legacy invocations unchanged, while making the explicit V2 modes
+    # safe-by-default and self-consistent for both planner and renderer.
+    if args.human_scene_mode == "single_only":
+        args.min_human_count = 1
+        args.max_human_count = 1
+        args.max_two_human_per_room = 0
+        if args.max_single_per_room <= 0:
+            args.max_single_per_room = 5
+        if args.max_scenes_per_room <= 0:
+            args.max_scenes_per_room = 5
+    elif args.human_scene_mode == "mixed_1_2":
+        args.min_human_count = 1
+        args.max_human_count = 2
+        if args.max_single_per_room <= 0:
+            args.max_single_per_room = 3
+        if args.max_two_human_per_room <= 0:
+            args.max_two_human_per_room = 2
+        if args.max_scenes_per_room <= 0:
+            args.max_scenes_per_room = 5
+    elif args.human_scene_mode == "two_only":
+        args.min_human_count = 2
+        args.max_human_count = 2
+        args.max_single_per_room = 0
+        if args.max_two_human_per_room <= 0:
+            args.max_two_human_per_room = 5
+        if args.max_scenes_per_room <= 0:
+            args.max_scenes_per_room = 5
+    if args.max_scenes_per_room < 0:
+        parser.error("--max-scenes-per-room must be >= 0")
+
     if args.audit_scenes_root is not None:
         aggregate = _audit_scenes_root_human_scene_collisions(
             args.audit_scenes_root,
@@ -6339,16 +6492,32 @@ def main():
             raise RuntimeError(
                 "--valid-single-json and --valid-two-human-json must be provided together"
             )
+        saved_candidates = json.loads(Path(args.valid_single_json).read_text())
+        expected_playback = {"frame_start": args.frame_start, "frame_end": args.frame_end, "motion_loop_mode": args.motion_loop_mode}
+        if saved_candidates.get("proxy_contract") != proxy_geometry.CONTRACT or saved_candidates.get("proxy_playback") != expected_playback:
+            raise ValueError("Candidate coordinate/timeline contract differs; recompute rather than re-admit historical geometry")
         _, valid_by_room = _load_valid_pairs_by_room(args.valid_single_json, "valid_pairs")
         _, valid_two_by_room = _load_valid_pairs_by_room(
             args.valid_two_human_json, "valid_two_human_groups"
         )
-        valid_groups_by_room, room_stats = _expand_pair_groups_to_multi_groups(
-            valid_by_room,
-            valid_two_by_room,
-            max_human_count=args.max_human_count,
-            allow_duplicate_motion_in_group=args.allow_duplicate_motion_in_group,
-        )
+        if args.human_scene_mode == "single_only":
+            valid_groups_by_room = {room_name: [] for room_name in valid_by_room}
+            room_stats = {
+                room_name: {
+                    "valid_single_pairs": len(rows),
+                    "valid_two_human_groups": 0,
+                    "valid_multi_human_groups": 0,
+                }
+                for room_name, rows in valid_by_room.items()
+            }
+            valid_two_by_room = {room_name: [] for room_name in valid_by_room}
+        else:
+            valid_groups_by_room, room_stats = _expand_pair_groups_to_multi_groups(
+                valid_by_room,
+                valid_two_by_room,
+                max_human_count=args.max_human_count,
+                allow_duplicate_motion_in_group=args.allow_duplicate_motion_in_group,
+            )
         prefilter_manifest = _build_miniscene_manifest(
             metadata,
             args.metadata,
@@ -6376,6 +6545,9 @@ def main():
             max_selected_motion_usage_per_manifest=args.max_selected_motion_usage_per_manifest,
             max_selected_identity_usage_per_manifest=args.max_selected_identity_usage_per_manifest,
             min_selected_spawn_configuration_distance_m=args.min_selected_spawn_configuration_distance_m,
+            max_scenes_per_room=args.max_scenes_per_room,
+            human_scene_mode=args.human_scene_mode,
+            motion_loop_mode=args.motion_loop_mode,
         )
         valid_by_room_before = dict(valid_by_room)
         valid_groups_by_room_before = dict(valid_groups_by_room)
@@ -6426,6 +6598,9 @@ def main():
             max_selected_motion_usage_per_manifest=args.max_selected_motion_usage_per_manifest,
             max_selected_identity_usage_per_manifest=args.max_selected_identity_usage_per_manifest,
             min_selected_spawn_configuration_distance_m=args.min_selected_spawn_configuration_distance_m,
+            max_scenes_per_room=args.max_scenes_per_room,
+            human_scene_mode=args.human_scene_mode,
+            motion_loop_mode=args.motion_loop_mode,
         )
         manifest, human_scene_collision_audit_report = _audit_manifest_human_scene_collisions(
             metadata,
@@ -6563,6 +6738,7 @@ def main():
         npz_root=args.npz_root,
         npz_trans_ground_axes=args.npz_trans_ground_axes,
         smplx_skeleton_batch_size=args.smplx_skeleton_batch_size,
+        proxy_playback={"frame_start": args.frame_start, "frame_end": args.frame_end, "motion_loop_mode": args.motion_loop_mode},
     )
     (
         valid_by_room,
@@ -6583,26 +6759,49 @@ def main():
         bounds_z_max_m=args.human_bounds_z_max_m,
     )
     audited_all_results = list(scene_collision_filter_report.get("audited_results", all_results))
-    (
-        valid_two_by_room,
-        valid_groups_by_room,
-        failed_near_misses_by_room,
-        room_stats,
-    ) = _build_multi_human_groups(
-        valid_by_room,
-        geometry_cache,
-        interhuman_mode=args.interhuman_mode,
-        interhuman_shape=args.interhuman_shape,
-        interhuman_margin_m=args.interhuman_margin_m,
-        interhuman_capsule_radius_m=args.interhuman_capsule_radius_m,
-        interhuman_window_frames=args.interhuman_window_frames,
-        near_miss_limit=args.near_miss_limit,
-        max_human_count=args.max_human_count,
-        allow_duplicate_motion_in_group=args.allow_duplicate_motion_in_group,
-        max_interhuman_pair_attempts_per_room=args.max_interhuman_pair_attempts_per_room,
-        target_interhuman_two_human_groups_per_room=args.target_interhuman_two_human_groups_per_room,
-        max_multihuman_clique_combos_per_room_size=args.max_multihuman_clique_combos_per_room_size,
-    )
+    if args.human_scene_mode == "single_only":
+        # This is the important performance path: single-human scenes never
+        # need the quadratic inter-human test or any clique construction.
+        valid_two_by_room = {room_name: [] for room_name in valid_by_room}
+        valid_groups_by_room = {room_name: [] for room_name in valid_by_room}
+        failed_near_misses_by_room = {room_name: [] for room_name in valid_by_room}
+        room_stats = {
+            room_name: {
+                "valid_single_pairs": len(rows),
+                "attempted_two_human_pairs": 0,
+                "valid_two_human_groups": 0,
+                "valid_multi_human_groups": 0,
+                "valid_group_count_by_human_count": {},
+                "interhuman_shape": str(args.interhuman_shape),
+                "required_threshold_policy": "disabled_for_single_human_mode",
+            }
+            for room_name, rows in valid_by_room.items()
+        }
+        print(
+            "BEDLAM360 planner: single_only mode; skipped inter-human grouping",
+            flush=True,
+        )
+    else:
+        (
+            valid_two_by_room,
+            valid_groups_by_room,
+            failed_near_misses_by_room,
+            room_stats,
+        ) = _build_multi_human_groups(
+            valid_by_room,
+            geometry_cache,
+            interhuman_mode=args.interhuman_mode,
+            interhuman_shape=args.interhuman_shape,
+            interhuman_margin_m=args.interhuman_margin_m,
+            interhuman_capsule_radius_m=args.interhuman_capsule_radius_m,
+            interhuman_window_frames=args.interhuman_window_frames,
+            near_miss_limit=args.near_miss_limit,
+            max_human_count=args.max_human_count,
+            allow_duplicate_motion_in_group=args.allow_duplicate_motion_in_group,
+            max_interhuman_pair_attempts_per_room=args.max_interhuman_pair_attempts_per_room,
+            target_interhuman_two_human_groups_per_room=args.target_interhuman_two_human_groups_per_room,
+            max_multihuman_clique_combos_per_room_size=args.max_multihuman_clique_combos_per_room_size,
+        )
     valid_groups_by_room, intra_scene_spawn_filter_report = _filter_groups_by_min_spawn_distance(
         valid_groups_by_room,
         args.min_selected_interhuman_spawn_distance_m,
@@ -6648,6 +6847,9 @@ def main():
         max_selected_motion_usage_per_manifest=args.max_selected_motion_usage_per_manifest,
         max_selected_identity_usage_per_manifest=args.max_selected_identity_usage_per_manifest,
         min_selected_spawn_configuration_distance_m=args.min_selected_spawn_configuration_distance_m,
+        max_scenes_per_room=args.max_scenes_per_room,
+        human_scene_mode=args.human_scene_mode,
+        motion_loop_mode=args.motion_loop_mode,
     )
     valid_by_room = _filter_valid_by_room_by_allowed_motion_ids(
         valid_by_room,
@@ -6660,7 +6862,8 @@ def main():
 
     _write_json(
         valid_single_path,
-        _valid_single_pairs_payload(args.metadata, metadata, valid_by_room),
+        _valid_single_pairs_payload(args.metadata, metadata, valid_by_room,
+            proxy_playback={"frame_start": args.frame_start, "frame_end": args.frame_end, "motion_loop_mode": args.motion_loop_mode}),
     )
     _write_json(
         all_single_path,
@@ -6721,6 +6924,13 @@ def main():
             ),
             "spawn_augmentation_report": spawn_augmentation_report,
             "planner_search_config": {
+                "human_scene_mode": str(args.human_scene_mode),
+                "max_scenes_per_room": int(args.max_scenes_per_room),
+                "max_single_per_room": int(args.max_single_per_room),
+                "max_two_human_per_room": int(args.max_two_human_per_room),
+                "max_interhuman_pair_attempts_per_room": int(args.max_interhuman_pair_attempts_per_room),
+                "target_interhuman_two_human_groups_per_room": int(args.target_interhuman_two_human_groups_per_room),
+                "max_multihuman_clique_combos_per_room_size": int(args.max_multihuman_clique_combos_per_room_size),
                 "spawn_yaw_sweep_deg": _parse_spawn_yaw_sweep_deg(args.spawn_yaw_sweep_deg),
                 "extra_free_space_spawn_samples": int(args.extra_free_space_spawn_samples),
                 "free_space_sampling_seed": int(args.free_space_sampling_seed),
@@ -6783,6 +6993,9 @@ def main():
         max_selected_motion_usage_per_manifest=args.max_selected_motion_usage_per_manifest,
         max_selected_identity_usage_per_manifest=args.max_selected_identity_usage_per_manifest,
         min_selected_spawn_configuration_distance_m=args.min_selected_spawn_configuration_distance_m,
+        max_scenes_per_room=args.max_scenes_per_room,
+        human_scene_mode=args.human_scene_mode,
+        motion_loop_mode=args.motion_loop_mode,
     )
     manifest, human_scene_collision_audit_report = _audit_manifest_human_scene_collisions(
         metadata,
